@@ -954,10 +954,22 @@ pub fn simplify_cfg(f: &mut Func) -> u32 {
     n
 }
 
-/// Orden de los bloques alcanzables. Prefiere que el sucesor vaya justo detrás; los que solo
-/// abortan van al final.
+/// Orden de los bloques alcanzables. Prefiere que el sucesor vaya justo detrás, pero solo si ya están
+/// colocados todos los que llevan a él: un bloque lejos de los suyos alarga la vida de los registros
+/// que usa. Los que solo abortan van al final.
 fn layout(f: &Func) -> Vec<BlockId> {
     let rpo = f.rpo();
+    // Bloques sin colocar que llevan a cada uno, aparte de los saltos hacia atrás.
+    let mut rank = vec![usize::MAX; f.blocks.len()];
+    for (i, b) in rpo.iter().enumerate() {
+        rank[*b] = i;
+    }
+    let mut waiting = vec![0usize; f.blocks.len()];
+    for &b in &rpo {
+        for s in f.blocks[b].term.succs().filter(|s| rank[*s] > rank[b]) {
+            waiting[s] += 1;
+        }
+    }
     let mut placed = vec![false; f.blocks.len()];
     let mut out = Vec::with_capacity(rpo.len());
     let mut last = Vec::new();
@@ -970,13 +982,14 @@ fn layout(f: &Func) -> Vec<BlockId> {
                 break;
             }
             out.push(b);
-            let free = |t: &BlockId| !placed[*t] && !matches!(f.blocks[*t].term, Term::Trap(_));
+            for s in f.blocks[b].term.succs().filter(|s| rank[*s] > rank[b]) {
+                waiting[s] -= 1;
+            }
+            let free = |t: &BlockId| {
+                !placed[*t] && waiting[*t] == 0 && !matches!(f.blocks[*t].term, Term::Trap(_))
+            };
             let next = match f.blocks[b].term {
-                Term::Jump(t) => Some(t),
-                // Una rama que vuelve a la otra va en medio: `if` sin `else`.
-                Term::Br { then, els, .. } if f.blocks[els].term == Term::Jump(then) => {
-                    [els, then].into_iter().find(free)
-                }
+                Term::Jump(t) => Some(t).filter(free),
                 Term::Br { then, els, .. } => [then, els].into_iter().find(free),
                 _ => None,
             };
