@@ -1,9 +1,10 @@
 //! API REST.
 
 use crate::report::{CompileReport, Limits, RunReport, MAX_CYCLES, MAX_TIME};
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, Json, Request as HttpRequest, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -15,20 +16,31 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Escapar el fuente en JSON puede multiplicar su tamaño.
 const MAX_BODY: usize = 6 * MAX_SOURCE + 4096;
 /// Tiempo para recibir el cuerpo de una petición.
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bytes de resultados sin enviar que se guardan a la vez. Un cliente que no lee no ocupa un
+/// hueco de trabajo, pero sí memoria.
+pub const MAX_UNSENT: usize = 128 * 1024 * 1024;
 const FILE: &str = "main.rs";
 
-/// Trabajos pesados a la vez: los demás esperan su turno.
-type Slots = Arc<Semaphore>;
+#[derive(Clone)]
+struct Capacity {
+    /// Trabajos pesados a la vez: los demás esperan su turno.
+    work: Arc<Semaphore>,
+    /// Bytes que aún caben sin enviar: si no hay sitio, la petición se rechaza.
+    unsent: Arc<Semaphore>,
+}
 
-pub fn router() -> Router {
+pub fn router(max_unsent: usize) -> Router {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let slots: Slots = Arc::new(Semaphore::new(cores.max(2)));
+    let capacity = Capacity {
+        work: Arc::new(Semaphore::new(cores.max(2))),
+        unsent: Arc::new(Semaphore::new(max_unsent)),
+    };
     Router::new()
         .route("/health", get(health))
         .route("/targets", get(targets))
@@ -43,7 +55,7 @@ pub fn router() -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(slots)
+        .with_state(capacity)
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -148,10 +160,41 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Resultado en JSON que ocupa su sitio hasta que se termina de enviar.
+struct Unsent {
+    json: Vec<u8>,
+    _room: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Unsent {
+    fn as_ref(&self) -> &[u8] {
+        &self.json
+    }
+}
+
+fn respond(result: &impl Serialize, unsent: Arc<Semaphore>) -> Response {
+    let Ok(json) = serde_json::to_vec(result) else {
+        return internal_error();
+    };
+    let room = u32::try_from(json.len()).map(|n| unsent.try_acquire_many_owned(n));
+    let Ok(Ok(room)) = room else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "el servidor tiene demasiados resultados sin enviar; inténtalo de nuevo en unos segundos",
+        );
+    };
+    let body = Bytes::from_owner(Unsent { json, _room: room });
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+fn internal_error() -> Response {
+    error(StatusCode::INTERNAL_SERVER_ERROR, "error interno")
+}
+
 /// Comprueba la petición y ejecuta `work` fuera de los hilos del servidor. `work` recibe un
 /// aviso que pasa a `true` si ya nadie espera el resultado.
-async fn heavy<T: Serialize + Send + 'static>(
-    slots: Slots,
+async fn heavy<T: Serialize>(
+    capacity: Capacity,
     http: HttpRequest,
     work: impl FnOnce(&Request, TargetArch, &AtomicBool) -> T + Send + 'static,
 ) -> Response {
@@ -175,7 +218,7 @@ async fn heavy<T: Serialize + Send + 'static>(
             format!("`max_cycles` no puede pasar de {MAX_CYCLES}"),
         );
     }
-    let Ok(slot) = slots.acquire_owned().await else {
+    let Ok(slot) = capacity.work.acquire_owned().await else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "el servidor se está cerrando",
@@ -185,23 +228,20 @@ async fn heavy<T: Serialize + Send + 'static>(
     let stop = guard.0.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        work(&req, target, &stop)
+        respond(&work(&req, target, &stop), capacity.unsent)
     });
-    match done.await {
-        Ok(r) => Json(r).into_response(),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "error interno"),
-    }
+    done.await.unwrap_or_else(|_| internal_error())
 }
 
-async fn compile_route(State(slots): State<Slots>, http: HttpRequest) -> Response {
-    heavy(slots, http, |r, target, _| {
+async fn compile_route(State(capacity): State<Capacity>, http: HttpRequest) -> Response {
+    heavy(capacity, http, |r, target, _| {
         CompileReport::new(&compile(&r.source, target, r.opt_level), &r.source, FILE)
     })
     .await
 }
 
-async fn run_route(State(slots): State<Slots>, http: HttpRequest) -> Response {
-    heavy(slots, http, |r, target, stop| {
+async fn run_route(State(capacity): State<Capacity>, http: HttpRequest) -> Response {
+    heavy(capacity, http, |r, target, stop| {
         let limits = Limits {
             cycles: r.max_cycles.unwrap_or(MAX_CYCLES),
             time: MAX_TIME,

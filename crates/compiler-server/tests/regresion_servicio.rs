@@ -3,19 +3,26 @@
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::http::{header, Request, StatusCode};
+use axum::routing::get;
+use axum::Router;
 use compiler_core::backend::TargetArch;
 use compiler_core::devices::{TrapKind, Verdict};
+use compiler_server::api;
 use compiler_server::report::{Limits, RunReport, MAX_CYCLES};
 use compiler_server::serve::serve;
 use http_body_util::BodyExt;
+use hyper::body::Frame;
 use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::future::pending;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tower::ServiceExt;
 
 const FOREVER: &str =
@@ -130,7 +137,7 @@ impl HttpBody for Silent {
     fn poll_frame(
         self: Pin<&mut Self>,
         _: &mut Context,
-    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         Poll::Pending
     }
 }
@@ -176,4 +183,76 @@ async fn las_conexiones_ociosas_se_cierran() {
         .expect("el servidor no se detiene")
         .unwrap();
     assert!(TcpStream::connect(addr).await.is_err());
+}
+
+/// Respuesta sin fin; al soltarla devuelve su permiso.
+struct Endless {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl HttpBody for Endless {
+    type Data = Bytes;
+    type Error = Infallible;
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&[0; 65536])))))
+    }
+}
+
+#[tokio::test]
+async fn quien_no_lee_pierde_la_conexion_y_quien_lee_despacio_no() {
+    let open = Arc::new(Semaphore::new(1));
+    let permits = open.clone();
+    let endless = move || async move {
+        Body::new(Endless {
+            _permit: permits.try_acquire_owned().unwrap(),
+        })
+    };
+    let app = Router::new().route("/", get(endless));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let idle = Duration::from_millis(400);
+    tokio::spawn(serve(listener, app, idle, pending::<()>()));
+
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let mut chunk = vec![0; 1 << 20];
+    let start = Instant::now();
+    while start.elapsed() < 2 * idle {
+        client.read_exact(&mut chunk).await.unwrap();
+        tokio::time::sleep(idle / 20).await;
+    }
+    assert_eq!(open.available_permits(), 0, "se cortó a quien sí leía");
+    let released = tokio::time::timeout(Duration::from_secs(5), open.acquire()).await;
+    assert!(released.is_ok(), "la respuesta sigue en memoria");
+}
+
+#[tokio::test]
+async fn los_resultados_sin_enviar_tienen_un_tope() {
+    let compile = |app: &Router| {
+        let body = json!({ "source": "fn main() {}", "target": "rv32im" });
+        app.clone()
+            .oneshot(post("/compile", body.to_string().into()))
+    };
+    let app = api::router(api::MAX_UNSENT);
+    let reply = compile(&app).await.unwrap().into_body();
+    let size = reply.collect().await.unwrap().to_bytes().len();
+
+    // Sitio para un resultado, no para dos.
+    let app = api::router(size + size / 2);
+    let unsent = compile(&app).await.unwrap();
+    assert_eq!(unsent.status(), StatusCode::OK);
+    let rejected = compile(&app).await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = rejected.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("sin enviar"), "{v}");
+    drop(unsent);
+    assert_eq!(compile(&app).await.unwrap().status(), StatusCode::OK);
 }

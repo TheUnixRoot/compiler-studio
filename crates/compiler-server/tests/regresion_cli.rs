@@ -151,3 +151,65 @@ fn los_errores_de_uso_estan_en_espanol() {
         }
     }
 }
+
+#[test]
+fn la_salida_recortada_se_avisa() {
+    let dir = folder("recorte");
+    let run = |n: u32| {
+        let src = format!("fn main() {{ for i in 0..{n} {{ print_i32(100000 + i); }} }}");
+        std::fs::write(dir.join("a.rs"), src).unwrap();
+        let args = ["run", "a.rs", "-t", "rv32im"];
+        let o = command(&args).current_dir(&dir).output().unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        text(&o.stdout)
+    };
+    let notice = "salida recortada: solo se muestran los primeros 256 KiB";
+    assert!(run(45_000).contains(notice));
+    assert!(!run(10).contains("recortada"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// La prueba deja sin sitio la salida estándar: el servidor se queda detenido en el anuncio y se
+/// puede mirar qué señales atiende ya.
+#[cfg(target_os = "linux")]
+#[test]
+fn las_senales_se_atienden_antes_de_anunciar_el_servidor() {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    const SIGINT: u64 = 1 << 1;
+    const SIGTERM: u64 = 1 << 14;
+    for (name, bits) in [("-INT", SIGINT), ("-TERM", SIGTERM)] {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        while writer.write(&[b' '; 4096]).is_ok() {}
+        writer.set_nonblocking(false).unwrap();
+        let mut server = command(&["serve", "--host", "127.0.0.1", "--port", "0"])
+            .stdout(OwnedFd::from(writer))
+            .spawn()
+            .unwrap();
+        let pid = server.id().to_string();
+        let handled = || {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            let mask = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+            u64::from_str_radix(mask.unwrap().trim(), 16).unwrap() & bits != 0
+        };
+        let start = Instant::now();
+        while !handled() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ready = handled();
+        // Sin nadie que lea, el anuncio falla y el servidor sigue.
+        drop(reader);
+        assert!(Command::new("kill")
+            .args([name, &pid])
+            .status()
+            .unwrap()
+            .success());
+        let code = server.wait().unwrap().code();
+        assert!(ready, "{name} no se atiende todavía");
+        assert_eq!(code, Some(0));
+    }
+}
