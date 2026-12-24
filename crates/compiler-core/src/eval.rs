@@ -62,8 +62,8 @@ impl<'p> Value<'p> {
 
 #[derive(Clone, Copy, Debug)]
 enum Base {
-    /// Marco y variable.
-    Local(u32, u32),
+    /// Posición en `Interp::vars`.
+    Local(u32),
     Const(u32),
 }
 
@@ -100,9 +100,10 @@ enum Stop<'p> {
 
 type R<'p, T> = Result<T, Stop<'p>>;
 
-struct Frame<'p> {
+struct Frame {
     f: FnId,
-    vars: Vec<Value<'p>>,
+    /// Posición de su primera variable en `Interp::vars`.
+    first: usize,
 }
 
 struct Interp<'p> {
@@ -111,7 +112,9 @@ struct Interp<'p> {
     consts: Vec<Value<'p>>,
     /// Primera palabra de cada campo de cada struct.
     offsets: Vec<Vec<u32>>,
-    frames: Vec<Frame<'p>>,
+    frames: Vec<Frame>,
+    /// Variables de todas las llamadas en curso.
+    vars: Vec<Value<'p>>,
     /// Palabras de pila que ocupa cada función.
     frame_words: Vec<u64>,
     stack: u64,
@@ -204,6 +207,7 @@ fn run_here<'p>(
         consts: p.consts.iter().map(constant).collect(),
         offsets: p.types.structs.iter().map(offsets).collect(),
         frames: Vec::new(),
+        vars: vec![EMPTY; p.fns[p.main].locals.len()],
         frame_words: p.fns.iter().map(words).collect(),
         stack: 0,
         held: 0,
@@ -214,8 +218,7 @@ fn run_here<'p>(
         anchor: std::ptr::addr_of!(anchor) as usize,
         line: 0,
     };
-    let main = vec![EMPTY; p.fns[p.main].locals.len()];
-    let (ret, trap) = match it.call(p.main, main) {
+    let (ret, trap) = match it.call(p.main, 0) {
         Ok(Value::One(Word::Int(v))) => (v as i32, None),
         Ok(_) => (0, None),
         Err(Stop::Trap(t)) => {
@@ -270,15 +273,15 @@ impl<'p> Interp<'p> {
         self.p.types.words(ty) as usize
     }
 
-    /// Ejecuta `f` con los argumentos ya colocados en sus variables.
-    fn call(&mut self, f: FnId, vars: Vec<Value<'p>>) -> R<'p, Value<'p>> {
+    /// Ejecuta `f`, cuyas variables empiezan en `first` y ya contienen los argumentos.
+    fn call(&mut self, f: FnId, first: usize) -> R<'p, Value<'p>> {
         let here = 0u8;
         let used = self.anchor.abs_diff(std::ptr::addr_of!(here) as usize);
         self.stack += self.frame_words[f];
         if self.frames.len() >= MAX_CALLS || self.stack > STACK_WORDS || used > HOST_LIMIT {
             return self.trap(TrapKind::StackOverflow);
         }
-        self.frames.push(Frame { f, vars });
+        self.frames.push(Frame { f, first });
         let r = self.block(&self.p.fns[f].body);
         self.frames.pop();
         self.stack -= self.frame_words[f];
@@ -290,26 +293,29 @@ impl<'p> Interp<'p> {
 
     // --- Lugares -------------------------------------------------------------
 
+    /// Posición de una variable de la función actual.
+    fn local(&self, l: LocalId) -> usize {
+        self.frames.last().map_or(0, |f| f.first) + l
+    }
+
     fn set_local(&mut self, l: LocalId, v: Value<'p>) {
-        if let Some(slot) = self.frames.last_mut().and_then(|f| f.vars.get_mut(l)) {
-            *slot = v;
-        }
+        let at = self.local(l);
+        self.vars[at] = v;
     }
 
     /// Resuelve un lugar a un puntero simbólico, evaluando sus índices.
     fn locate(&mut self, p: &'p Place) -> R<'p, Pointer> {
-        let local = |l: LocalId| Base::Local(self.frames.len() as u32 - 1, l as u32);
         let (base, mut ty) = match &p.root {
             Root::Const(c) => (Base::Const(*c as u32), &self.p.consts[*c].ty),
             Root::Local(l) => {
                 let f = self.frames.last().map_or(self.p.main, |f| f.f);
-                (local(*l), &self.p.fns[f].locals[*l].ty)
+                let base = Base::Local(self.local(*l) as u32);
+                (base, &self.p.fns[f].locals[*l].ty)
             }
             Root::Temp(l, e) => {
-                let base = local(*l);
                 let v = self.expr(e)?;
                 self.set_local(*l, v);
-                (base, &e.ty)
+                (Base::Local(self.local(*l) as u32), &e.ty)
             }
         };
         let mut ptr = Pointer { base, at: 0 };
@@ -337,7 +343,7 @@ impl<'p> Interp<'p> {
 
     fn get(&self, p: Pointer, words: usize) -> Option<&[Word<'p>]> {
         let v = match p.base {
-            Base::Local(f, l) => self.frames.get(f as usize)?.vars.get(l as usize)?,
+            Base::Local(l) => self.vars.get(l as usize)?,
             Base::Const(c) => self.consts.get(c as usize)?,
         };
         let at = p.at as usize;
@@ -359,10 +365,10 @@ impl<'p> Interp<'p> {
     fn store(&mut self, ptr: Pointer, v: &Value<'p>) -> R<'p, ()> {
         let (at, from) = (ptr.at as usize, v.words());
         let to = match ptr.base {
-            Base::Local(f, l) => self.frames.get_mut(f as usize).and_then(|f| {
-                let var = f.vars.get_mut(l as usize)?.words_mut();
-                var.get_mut(at..at + from.len())
-            }),
+            Base::Local(l) => {
+                let var = self.vars.get_mut(l as usize);
+                var.and_then(|v| v.words_mut().get_mut(at..at + from.len()))
+            }
             Base::Const(_) => None,
         };
         match to {
@@ -417,9 +423,11 @@ impl<'p> Interp<'p> {
     }
 
     fn expr(&mut self, e: &'p TExpr) -> R<'p, Value<'p>> {
-        let held = self.held;
+        // Al acabar, también con `break` o `return`, sobra lo que se reservó para calcularla.
+        let (held, vars) = (self.held, self.vars.len());
         let r = self.eval(e);
         self.held = held;
+        self.vars.truncate(vars);
         r
     }
 
@@ -475,14 +483,15 @@ impl<'p> Interp<'p> {
             }
             TExprKind::Call(f, args) => {
                 let func = &self.p.fns[*f];
+                let first = self.vars.len();
                 self.hold(func.locals.len())?;
-                let mut vars = vec![EMPTY; func.locals.len()];
+                self.vars.resize(first + func.locals.len(), EMPTY);
                 for (p, a) in func.params.iter().zip(args) {
                     let v = self.expr(a)?;
                     self.hold(v.words().len())?;
-                    vars[*p] = v;
+                    self.vars[first + *p] = v;
                 }
-                self.call(*f, vars)?
+                self.call(*f, first)?
             }
             TExprKind::Intrinsic(i, args) => {
                 let args: Vec<Value> = args.iter().map(|a| self.expr(a)).collect::<R<_>>()?;

@@ -183,3 +183,10 @@ fn los_indices_de_un_for_no_se_comprueban() {
         .filter(|i| matches!(i.inst, Inst::Bounds { .. }));
     assert_eq!(checks.count(), 0, "{}", ir::dump(&m).0);
 }
+
+#[test]
+fn un_indice_que_siempre_falla_corta_el_bloque() {
+    // Lo que sigue a la comprobación no se ejecuta, pero tampoco puede leer un registro sin definir.
+    let src = "fn main() -> i32 { let mut a = [3, 4]; for i in -2..-1 { a[i] += 5; } a[0] }";
+    assert!(equivalent("índice negativo", src));
+}
