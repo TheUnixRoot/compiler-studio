@@ -11,6 +11,7 @@ pub use consteval::{fold_binary, fold_unary};
 
 use crate::ast::{self, Expr, ExprKind, Item, TypeExpr, TypeKind};
 use crate::diag::{Diagnostic, Diagnostics};
+use crate::parser::MAX_NESTING;
 use crate::span::Span;
 use crate::tast::*;
 use std::collections::HashMap;
@@ -447,7 +448,13 @@ impl<'a> Sema<'a> {
     }
 
     /// Comprueba que se puede formar `[elem; n]`.
-    pub(crate) fn array_ok(&mut self, elem: &Ty, n: u32, elem_span: Span, span: Span) -> bool {
+    pub(crate) fn array_ok<'t>(
+        &mut self,
+        elem: &'t Ty,
+        n: u32,
+        elem_span: Span,
+        span: Span,
+    ) -> bool {
         let (words, cells) = (self.types.words(elem), self.types.cells(elem));
         if words == 0 {
             let shown = self.types.show(elem).to_string();
@@ -455,6 +462,19 @@ impl<'a> Sema<'a> {
                 Diagnostic::error("S0003", elem_span, "array de elementos vacíos")
                     .label(format!("`{shown}` no ocupa memoria"))
                     .hint("si solo importa cuántos hay, basta un entero"),
+            );
+            return false;
+        }
+        // Un tipo escrito ya está acotado, pero `let a = [a];` repetido anida sin fin.
+        let inner = |t: &&'t Ty| match t {
+            Ty::Array(e, _) => Some(&**e),
+            _ => None,
+        };
+        if std::iter::successors(Some(elem), inner).count() > MAX_NESTING as usize {
+            self.diags.push(
+                Diagnostic::error("S0004", span, "demasiados arrays anidados")
+                    .label(format!("el máximo son {MAX_NESTING} niveles"))
+                    .hint("usa un solo array y calcula el índice: `a[fila * ancho + columna]`"),
             );
             return false;
         }

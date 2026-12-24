@@ -370,15 +370,15 @@ impl<'s, 'a> FnCx<'s, 'a> {
 
     fn block(&mut self, b: &ast::Block, expected: Option<&Ty>) -> TBlock {
         self.scoped(|cx| {
-            let dead = cx.diverges;
+            let before = std::mem::replace(&mut cx.diverges, false);
             let stmts = b.stmts.iter().filter_map(|s| cx.stmt(s)).collect();
             let tail = b.tail.as_ref().map(|e| Box::new(cx.expr(e, expected)));
             let ty = match &tail {
-                Some(e) if dead => e.ty.clone(),
                 _ if cx.diverges => Ty::Never,
                 Some(e) => e.ty.clone(),
                 None => Ty::Unit,
             };
+            cx.diverges |= before;
             TBlock {
                 stmts,
                 tail,
@@ -602,12 +602,20 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         };
                         mk(TExprKind::Len(p, n), ty)
                     }
+                    (Ty::Array(..), _) => {
+                        self.s.diags.push(
+                            Diagnostic::error("S0009", span, "`.len()` sobre un array temporal")
+                                .label("el array todavía no está en ninguna variable")
+                                .hint("guárdalo antes: `let a = …;` y después `a.len()`"),
+                        );
+                        error(span)
+                    }
                     (t, _) => {
                         let shown = self.show(&t);
                         self.s.diags.push(
                             Diagnostic::error("E0599", span, "`.len()` solo existe en arrays")
                                 .label(format!("esto es `{shown}`"))
-                                .hint("guarda antes el array en una variable"),
+                                .hint("solo los arrays tienen longitud"),
                         );
                         error(span)
                     }
@@ -691,11 +699,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
             ExprKind::Return(v) => {
                 if self.in_const {
-                    self.s.diags.push(Diagnostic::error(
-                        "E0572",
-                        span,
-                        "`return` fuera de una función",
-                    ));
+                    self.s.diags.push(
+                        Diagnostic::error("E0572", span, "`return` fuera de una función")
+                            .label("una constante no tiene de dónde volver"),
+                    );
                     return error(span);
                 }
                 let ret = self.ret.clone();
