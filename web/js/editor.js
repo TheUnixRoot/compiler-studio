@@ -4,15 +4,19 @@ import { rust } from "./highlight.js";
 
 const ROW = 20;
 const PAD = 10;
+/** Hueco a la derecha del cursor, igual que el de las filas. */
+const MARGIN = 40;
 
 export class Editor {
   /** `onChange()` al editar; `onHover(línea | 0)` y `onPick(línea)` con el ratón. */
   constructor({ onChange, onHover, onPick }) {
     this.area = $("source");
     this.box = $("editor");
+    this.rows = [];
+    this.nums = [];
     this.html = [];
-    this.links = new Map();
-    this.area.addEventListener("input", () => { this.render(); onChange(); });
+    this.lit = 0;
+    this.area.addEventListener("input", () => { this.render(); this.follow(); onChange(); });
     this.area.addEventListener("keydown", (e) => this.key(e));
     const line = (e) => {
       const n = Math.floor((e.clientY - this.area.getBoundingClientRect().top) / ROW) + 1;
@@ -35,21 +39,36 @@ export class Editor {
     this.box.scrollTo(0, 0);
   }
 
+  /** Cambia todo el texto como si se hubiera escrito: Ctrl+Z recupera el anterior. */
+  replace(s) {
+    const focused = document.activeElement;
+    this.area.focus({ preventScroll: true });
+    this.area.select();
+    document.execCommand("insertText", false, s);
+    this.area.setSelectionRange(0, 0);
+    this.clear();
+    this.box.scrollTo(0, 0);
+    focused.focus();
+  }
+
   /** Actualiza solo las líneas que han cambiado. */
   render() {
     const next = rust(this.area.value);
-    const rows = $("rows");
-    const gutter = $("gutter");
-    if (next.length !== this.html.length) {
+    const { rows, nums } = this;
+    if (next.length !== rows.length) {
       // Se han movido las líneas: los colores y subrayados anteriores ya no valen.
       this.clear();
-      while (rows.childElementCount > next.length) { rows.lastChild.remove(); gutter.lastChild.remove(); }
-      while (rows.childElementCount < next.length) {
-        rows.append(el("div"));
-        gutter.append(el("div", {}, String(gutter.childElementCount + 1)));
+      for (const n of [...rows.splice(next.length), ...nums.splice(next.length)]) n.remove();
+      const text = new DocumentFragment();
+      const numbers = new DocumentFragment();
+      while (rows.length < next.length) {
+        rows.push(text.appendChild(el("div")));
+        nums.push(numbers.appendChild(el("div", {}, String(rows.length))));
       }
+      $("rows").append(text);
+      $("gutter").append(numbers);
     }
-    next.forEach((h, i) => { if (h !== this.html[i]) rows.children[i].innerHTML = h; });
+    next.forEach((h, i) => { if (h !== this.html[i]) rows[i].innerHTML = h; });
     this.html = next;
   }
 
@@ -60,28 +79,31 @@ export class Editor {
 
   /** `colors`: línea → índice de color. `gone`: líneas cuyo código ha eliminado el optimizador. */
   link(colors, gone) {
-    this.colors = colors;
-    for (const id of ["rows", "gutter"]) {
-      [...$(id).children].forEach((row, i) => {
-        const c = colors.get(i + 1);
-        row.className = c == null ? (gone.has(i + 1) && id === "gutter" ? "gone" : "") : `linked c${c}`;
-        if (id === "gutter") row.title = gone.has(i + 1) ? "El optimizador ha eliminado o resuelto esta línea" : "";
-      });
-    }
+    this.rows.forEach((row, i) => {
+      const c = colors.get(i + 1);
+      const cls = c == null ? "" : `linked c${c}`;
+      const dead = gone.has(i + 1);
+      row.className = cls;
+      this.nums[i].className = cls || (dead ? "gone" : "");
+      this.nums[i].title = dead ? "El optimizador ha eliminado o resuelto esta línea" : "";
+    });
+    this.hot(this.lit);
   }
 
   hot(line) {
-    for (const id of ["rows", "gutter"]) {
-      for (const n of $(id).querySelectorAll(".hot")) n.classList.remove("hot");
-      if (line) $(id).children[line - 1]?.classList.add("hot");
+    for (const list of [this.rows, this.nums]) {
+      list[this.lit - 1]?.classList.remove("hot");
+      list[line - 1]?.classList.add("hot");
     }
+    this.lit = line;
   }
 
   /** Subraya los diagnósticos. Las posiciones del compilador son bytes UTF-8. */
   mark(diagnostics) {
     const bytes = new TextEncoder().encode(this.area.value);
-    const index = (b) => new TextDecoder().decode(bytes.subarray(0, b)).length;
-    for (const n of $("gutter").querySelectorAll(".error")) n.classList.remove("error");
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    const index = (b) => decoder.decode(bytes.subarray(0, b)).length;
+    for (const n of this.nums) n.classList.remove("error");
     $("marks").replaceChildren(...diagnostics.map((d) => {
       const start = index(d.span.start);
       const text = this.area.value;
@@ -90,24 +112,74 @@ export class Editor {
       if (stop < 0) stop = text.length;
       const end = Math.min(Math.max(index(d.span.end), start + 1), Math.max(stop, start + 1));
       const line = text.slice(0, start).split("\n").length;
-      if (d.severity === "error") $("gutter").children[line - 1]?.classList.add("error");
+      if (d.severity === "error") this.nums[line - 1]?.classList.add("error");
       const col = width(text.slice(from, start));
-      const cols = Math.max(1, width(text.slice(from, end)) - col);
-      return el("span", {
-        class: d.severity,
-        style: { top: `${(line - 1) * ROW}px`, left: `calc(${PAD}px + ${col}ch)`, width: `${cols}ch` },
-      });
+      let left = `calc(${PAD}px + ${col}ch)`;
+      let size = `${Math.max(1, width(text.slice(from, end)) - col)}ch`;
+      // Fuera del alfabeto latino un carácter puede no ocupar una columna: se mide lo pintado.
+      if (/[^\t -\u024f]/.test(text.slice(from, end))) {
+        const x = this.measure(line, start - from);
+        left = `${x}px`;
+        size = `max(1ch, ${this.measure(line, end - from) - x}px)`;
+      }
+      return el("span", { class: d.severity, style: { top: `${(line - 1) * ROW}px`, left, width: size } });
     }));
   }
+
+  /** Píxeles desde el borde del código hasta el carácter `at` de una línea. */
+  measure(line, at) {
+    if (at === 0) return PAD;
+    const row = this.rows[line - 1];
+    const range = document.createRange();
+    range.selectNodeContents(row);
+    const texts = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) {
+      const { length } = texts.currentNode;
+      if (at <= length) {
+        range.setEnd(texts.currentNode, at);
+        break;
+      }
+      at -= length;
+    }
+    return range.getBoundingClientRect().right - $("code").getBoundingClientRect().left;
+  }
+
+  /**
+   * Mantiene a la vista el cursor. El navegador no lo hace bien: el <textarea> mide lo que su
+   * contenido y no sabe que los números de línea tapan parte de la caja. Espera al siguiente
+   * fotograma, cuando la tecla ya ha movido el cursor.
+   */
+  follow() {
+    cancelAnimationFrame(this.frame);
+    this.frame = requestAnimationFrame(() => {
+      const { box, area } = this;
+      const at = area.selectionDirection === "backward" ? area.selectionStart : area.selectionEnd;
+      const before = area.value.slice(0, at).split("\n");
+      const top = (before.length - 1) * ROW;
+      const x = this.measure(before.length, before.at(-1).length);
+      box.scrollTop = Math.max(top + 2 * ROW - box.clientHeight, Math.min(box.scrollTop, top));
+      const hidden = x < box.scrollLeft + PAD;
+      box.scrollLeft = hidden ? x - (2 * this.room()) / 3 : Math.max(box.scrollLeft, x + MARGIN - this.room());
+    });
+  }
+
+  /** Ancho visible del código. */
+  room() { return this.box.clientWidth - $("gutter").offsetWidth; }
 
   /** Lleva el cursor a una posición (columna en caracteres, desde 1). */
   goto(line, col) {
     const lines = this.area.value.split("\n");
+    // El compilador no cuenta la marca BOM en las columnas.
+    if (line === 1 && lines[0].startsWith("\ufeff")) col++;
     const before = lines.slice(0, line - 1).reduce((n, l) => n + l.length + 1, 0);
-    const at = before + [...(lines[line - 1] ?? "")].slice(0, col - 1).join("").length;
+    const chars = [...(lines[line - 1] ?? "")].slice(0, col - 1).join("").length;
     this.area.focus({ preventScroll: true });
-    this.area.setSelectionRange(at, at);
+    this.area.setSelectionRange(before + chars, before + chars);
+    this.box.scrollIntoView({ block: "nearest" });
     this.reveal(line);
+    const x = this.measure(line, chars);
+    const { scrollLeft } = this.box;
+    if (x < scrollLeft + PAD || x > scrollLeft + this.room() - 3 * MARGIN) this.box.scrollLeft = x - this.room() / 3;
   }
 
   reveal(line) {
@@ -139,6 +211,7 @@ export class Editor {
         a.setSelectionRange(at, at);
       } else a.setSelectionRange(start, start + text.length);
     };
+    if (/^(Arrow|Home|End|Page)/.test(e.key)) this.follow();
     if (e.key === "Escape") this.escaped = true;
     else if (e.key === "Tab" && !e.ctrlKey && !e.altKey) {
       // Escape y después Tab sale del editor.

@@ -1,7 +1,7 @@
 // Pestaña «Ejecución & Verificación».
 import { $, el, number, hex } from "./util.js";
 
-export function showIdle(onRun, message = "Ejecuta el programa para ver la consola, los registros y la comparación con el intérprete de referencia.") {
+export function showIdle(message, onRun) {
   $("view-run").replaceChildren(el("div", { class: "empty" }, message,
     onRun && el("div", {}, el("button", { class: "btn primary", onclick: onRun }, "Compilar y Ejecutar"))));
 }
@@ -59,7 +59,8 @@ function board(leds, digits) {
 
 export function showRun(r, goto) {
   const soft = r.target !== "rv32im";
-  const last = r.port.length ? r.port[r.port.length - 1] : null;
+  // `port` solo trae los primeros valores.
+  const last = r.port_last ?? r.port.at(-1);
   const figure = (label, value, title) => el("div", { title }, el("span", { class: "muted" }, label), el("b", {}, value));
   const peripherals = r.framebuffer_b64 || r.gpio || last != null;
   $("view-run").replaceChildren(el("div", { class: "scroll pad" },

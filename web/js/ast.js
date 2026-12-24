@@ -6,7 +6,7 @@ function tree(ast) {
   const rows = ast.nodes.map((n, i) => {
     const leaf = !(ast.nodes[i + 1]?.depth > n.depth);
     return el("div", { class: leaf ? "leaf" : null, style: { "--d": n.depth }, "data-src": n.line || null },
-      el("button", { "aria-label": "Plegar o desplegar", tabindex: leaf ? -1 : null }),
+      el("button", { "aria-label": "Plegar o desplegar", "aria-expanded": leaf ? null : "true", tabindex: leaf ? -1 : null }),
       el("span", { class: "kind" }, n.kind),
       n.text && el("span", {}, n.text),
       n.ty && el("span", { class: "ty" }, n.ty));
@@ -14,7 +14,7 @@ function tree(ast) {
   box.addEventListener("click", (e) => {
     if (e.target.tagName !== "BUTTON") return;
     const i = rows.indexOf(e.target.parentElement);
-    rows[i].classList.toggle("shut");
+    e.target.setAttribute("aria-expanded", String(!rows[i].classList.toggle("shut")));
     let shut = Infinity;
     rows.forEach((row, k) => {
       const d = ast.nodes[k].depth;
@@ -43,8 +43,9 @@ function ownership(b, onPick) {
         el("td", {}, el("span", { class: v.copy ? "tag copy" : "tag move" }, v.copy ? "Copy" : "Move")),
         count(v.moves), count(v.borrows_shared), count(v.borrows_mut)))))),
     el("ul", { class: "events" }, f.events.filter((e) => e.kind !== "declare").map((e) =>
-      el("li", { "data-src": e.span.line, onclick: () => onPick(e.span.line, e.span.col) },
-        el("span", { class: "at" }, `L${e.span.line}`), el("span", { class: e.kind }, rich(e.text))))),
+      el("li", { "data-src": e.span.line },
+        el("button", { onclick: () => onPick(e.span.line, e.span.col) },
+          el("span", { class: "at" }, `L${e.span.line}`), el("span", { class: e.kind }, rich(e.text)))))),
   ]);
 }
 
