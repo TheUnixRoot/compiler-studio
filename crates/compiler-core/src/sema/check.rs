@@ -645,6 +645,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
             None => unit(span),
         };
         // El primer `break` fija el tipo si el contexto no lo ha hecho.
+        let free = want == Ty::Never;
         let want = if first && v.is_none() {
             Ty::Unit
         } else if want == Ty::Never {
@@ -655,7 +656,12 @@ impl<'s, 'a> FnCx<'s, 'a> {
         if let Some(l) = self.loops.last_mut() {
             l.result = Some(want.clone());
         }
-        let found = self.coerce(found, &want, "el valor del `break`");
+        // Sin un tipo que lo exija, un `&mut T` se mueve en lugar de volver a prestarse.
+        let found = if free {
+            found
+        } else {
+            self.coerce(found, &want, "el valor del `break`")
+        };
         mk(v.is_some().then(|| Box::new(found)))
     }
 

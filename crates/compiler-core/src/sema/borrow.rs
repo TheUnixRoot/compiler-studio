@@ -498,7 +498,8 @@ impl<'a> Checker<'a> {
     /// El dueño del préstamo debe vivir al menos hasta el ámbito `depth`.
     fn check_lifetime(&mut self, o: &Origin, depth: u32) {
         // A través de una referencia se presta lo apuntado, que ya figura con su propio dueño.
-        if self.local_depth[o.owner] <= depth || !direct(&o.path) {
+        let outlives = self.local_depth[o.owner] <= depth || !direct(&o.path);
+        if outlives || self.state.is_none() {
             return;
         }
         let l = &self.f.locals[o.owner];

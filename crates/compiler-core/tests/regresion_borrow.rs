@@ -284,6 +284,30 @@ fn un_parametro_referencia_vive_mas_que_los_demas() {
 }
 
 #[test]
+fn lo_inalcanzable_no_presta() {
+    prints(
+        "1",
+        "fn f(mut r: &i32) { print_i32(*r); let x = 2; return; r = &x; print_i32(*r); }
+        fn main() { f(&1); }",
+    );
+}
+
+#[test]
+fn break_mueve_una_referencia_mutable() {
+    fails(
+        "E0382",
+        "`v` se movió aquí",
+        "fn f(v: &mut i32) -> i32 { let a = *(loop { break v; }); «*v» + a }
+        fn main() { let mut x = 1; print_i32(f(&mut x)); }",
+    );
+    prints(
+        "4",
+        "fn f(v: &mut i32) -> i32 { let a: &mut i32 = loop { break v; }; *a += 3; *a }
+        fn main() { let mut x = 1; print_i32(f(&mut x)); }",
+    );
+}
+
+#[test]
 fn volver_a_prestar_sobre_la_misma_variable() {
     prints(
         "2",
