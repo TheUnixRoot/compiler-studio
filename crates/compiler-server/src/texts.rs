@@ -14,7 +14,7 @@ pub fn io_cause(e: &io::Error) -> String {
         K::NotADirectory => "una parte de la ruta no es una carpeta",
         K::StorageFull => "no queda espacio en el disco",
         K::ReadOnlyFilesystem => "el disco es de solo lectura",
-        K::InvalidInput | K::InvalidFilename => "el nombre no es válido",
+        K::InvalidInput => "el nombre no es válido",
         K::BrokenPipe => "el programa que leía la salida la ha cerrado",
         K::AddrInUse => "el puerto está ocupado",
         K::AddrNotAvailable => "la dirección no es de esta máquina",

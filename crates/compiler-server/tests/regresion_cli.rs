@@ -104,7 +104,7 @@ fn la_ayuda_esta_en_espanol() {
 
 #[test]
 fn los_errores_de_uso_estan_en_espanol() {
-    let cases: [(&[&str], &str); 13] = [
+    let cases: [(&[&str], &str); 14] = [
         (&["compile", "example:01"], "falta --target <DESTINO>"),
         (
             &["compile", "a.rs", "-t", "x86"],
@@ -136,6 +136,10 @@ fn los_errores_de_uso_estan_en_espanol() {
             "no existe el fichero o la carpeta",
         ),
         (&["healthcheck", "--port", "1"], "conexión rechazada"),
+        (
+            &["serve", "--host", "un nombre imposible"],
+            "no se encuentra esa dirección",
+        ),
     ];
     for (args, expected) in cases {
         let o = studio(args);

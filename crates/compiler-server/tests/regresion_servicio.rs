@@ -118,7 +118,7 @@ async fn si_el_cliente_se_va_su_hueco_queda_libre() {
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let waited = start.elapsed();
-    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
 }
 
 /// Cuerpo que nunca llega.

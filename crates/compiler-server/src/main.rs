@@ -111,15 +111,18 @@ async fn bind(args: &ServeArgs, try_next_ports: bool) -> Result<TcpListener, Str
         match TcpListener::bind((args.host.as_str(), port)).await {
             Ok(l) => return Ok(l),
             Err(e) => {
-                error = format!(
-                    "no se puede escuchar en {}:{port}: {}",
-                    args.host,
-                    texts::io_cause(&e)
-                );
+                // Sin código del sistema, lo que ha fallado es buscar el nombre.
+                let why = match e.raw_os_error() {
+                    Some(_) => texts::io_cause(&e),
+                    None => "no se encuentra esa dirección".to_owned(),
+                };
+                error = format!("no se puede escuchar en {}:{port}: {why}", args.host);
             }
         }
     }
-    Err(format!("{error}. Prueba con otro puerto: --port 9000"))
+    Err(format!(
+        "{error}. Prueba con otro puerto o dirección: --port 9000 --host 127.0.0.1"
+    ))
 }
 
 /// `0.0.0.0` no es navegable en Windows: se muestra `localhost`.
