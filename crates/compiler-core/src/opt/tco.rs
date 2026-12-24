@@ -29,7 +29,7 @@ fn returns_result(f: &Func, mut b: BlockId, mut at: usize, dst: Option<Reg>) -> 
 
 /// Registros que pueden contener la dirección de una variable de este marco.
 fn local_pointers(f: &Func) -> RegSet {
-    let mut set = RegSet::new(f.regs.len());
+    let mut set = RegSet::default();
     let mut stored = false;
     loop {
         let mut changed = false;
@@ -70,12 +70,28 @@ fn local_pointers(f: &Func) -> RegSet {
     }
 }
 
+/// ¿Están en posición de cola todas las llamadas de `f` a sí misma en esa línea? Tras el pase solo
+/// quedan las que pasan la dirección de una variable local.
+pub fn in_tail_position(f: &Func, id: usize, line: u32) -> bool {
+    f.blocks.iter().enumerate().all(|(b, block)| {
+        block.insts.iter().enumerate().all(|(i, x)| match &x.inst {
+            Inst::Call { dst, f: g, .. } if *g == id && x.line == line => {
+                returns_result(f, b, i + 1, *dst)
+            }
+            _ => true,
+        })
+    })
+}
+
 pub fn tail_calls(f: &mut Func, id: usize) -> u32 {
     let mut sites = Vec::new();
     let local = local_pointers(f);
     for (b, block) in f.blocks.iter().enumerate() {
         for (i, x) in block.insts.iter().enumerate() {
-            let Inst::Call { dst, f: g, args } = &x.inst else {
+            let Inst::Call {
+                dst, f: g, args, ..
+            } = &x.inst
+            else {
                 continue;
             };
             let escapes = args.iter().any(|a| a.reg().is_some_and(|r| local.has(r)));

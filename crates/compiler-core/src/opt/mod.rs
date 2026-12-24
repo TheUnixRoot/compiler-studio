@@ -14,6 +14,7 @@ use crate::ir::Module;
 use serde::Serialize;
 
 pub use inline::{find_recursion, Recursion};
+pub(crate) use tco::in_tail_position;
 
 /// Rondas de limpieza como máximo.
 const MAX_ROUNDS: usize = 12;
@@ -116,7 +117,10 @@ pub fn optimize(m: &mut Module, cfg: Config) -> OptStats {
         }
     }
     if cfg.level >= 1 {
-        s.run(m, "Código muerto", inline::prune);
+        // Cada integración parte su bloque en varios: unirlos ya abarata los demás pases.
+        s.run(m, "Código muerto", |m| {
+            inline::prune(m) + each(m, passes::simplify_cfg)
+        });
         clean(m, &mut s);
         if cfg.level >= 2 {
             let rotate = if cfg.no_calls {

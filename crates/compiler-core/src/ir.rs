@@ -8,6 +8,7 @@
 
 use crate::devices::{Devices, Outcome, Platform, PrintKind, Trap, TrapKind};
 use std::fmt::{self, Write};
+use std::ops::Range;
 use std::sync::Arc;
 
 pub type Reg = u32;
@@ -214,6 +215,8 @@ pub enum Inst {
         dst: Option<Reg>,
         f: usize,
         args: Vec<Operand>,
+        /// Instante en el que ocurre; ver `Slot::life`.
+        at: u64,
     },
     Print {
         kind: PrintKind,
@@ -428,6 +431,9 @@ pub struct Block {
 pub struct Slot {
     pub name: Arc<str>,
     pub words: u32,
+    /// Instantes en los que empieza y acaba su ámbito, contados según el orden del fuente. Dos
+    /// variables cuyos ámbitos no se solapan pueden ocupar el mismo sitio.
+    pub life: (u64, u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -458,6 +464,13 @@ impl Func {
     }
     pub fn insts(&self) -> impl Iterator<Item = &Instr> {
         self.blocks.iter().flat_map(|b| &b.insts)
+    }
+    /// Variables que aparecen en alguna instrucción, tantas veces como lo hagan.
+    pub fn used_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
+        self.insts().filter_map(|i| match i.inst.addr()?.base {
+            Base::Slot(s) => Some(s),
+            _ => None,
+        })
     }
     /// Predecesores de cada bloque.
     pub fn preds(&self) -> Vec<Vec<BlockId>> {
@@ -520,6 +533,53 @@ impl Module {
     }
 }
 
+// --- Reparto de memoria --------------------------------------------------------
+
+/// Vive durante todo el programa.
+pub const FOREVER: (u64, u64) = (0, u64::MAX);
+
+#[derive(Clone)]
+struct Placed {
+    at: u32,
+    words: u32,
+    life: (u64, u64),
+}
+
+/// Memoria repartida entre variables, por orden de dirección. Las que nunca coinciden comparten sitio.
+#[derive(Clone, Default)]
+pub struct Layout(Vec<Placed>);
+
+impl Layout {
+    /// Primera dirección de `space` con `words` palabras libres durante `life`.
+    pub fn place(&mut self, words: u32, life: (u64, u64), space: Range<u32>) -> Option<u32> {
+        let mut at = space.start;
+        for p in &self.0 {
+            if p.at >= at.saturating_add(words) {
+                break;
+            }
+            if p.life.0 < life.1 && life.0 < p.life.1 {
+                at = at.max(p.at + p.words);
+            }
+        }
+        if at.checked_add(words)? > space.end {
+            return None;
+        }
+        let i = self.0.partition_point(|p| p.at <= at);
+        self.0.insert(i, Placed { at, words, life });
+        Some(at)
+    }
+    /// Palabras que ocupa algo.
+    pub fn used(&self) -> u32 {
+        let (mut n, mut end) = (0, 0);
+        for p in &self.0 {
+            let to = p.at + p.words;
+            n += to.saturating_sub(end.max(p.at));
+            end = end.max(to);
+        }
+        n
+    }
+}
+
 // --- Presentación ------------------------------------------------------------
 
 struct Show<'a, T>(&'a Module, &'a Func, &'a T);
@@ -578,7 +638,9 @@ impl fmt::Display for Show<'_, Inst> {
             Inst::Str { dst, id } => write!(f, "{} = str#{id}", r(dst)),
             Inst::Load { dst, addr } => write!(f, "{} = load [{}]", r(dst), a(addr)),
             Inst::Store { addr, src } => write!(f, "store [{}], {}", a(addr), o(src)),
-            Inst::Call { dst, f: id, args } => {
+            Inst::Call {
+                dst, f: id, args, ..
+            } => {
                 if let Some(d) = dst {
                     write!(f, "{} = ", r(d))?;
                 }
@@ -924,7 +986,7 @@ impl Machine<'_> {
                     let a = self.addr(&fr, addr);
                     *self.cell(a, true).map_err(fault)? = val(&fr, src);
                 }
-                Inst::Call { dst, f, args } => {
+                Inst::Call { dst, f, args, .. } => {
                     let args: Vec<u32> = args.iter().map(|a| val(&fr, a)).collect();
                     if calls.len() >= MAX_CALLS {
                         return Err(fault(Trap::new(TrapKind::StackOverflow)));

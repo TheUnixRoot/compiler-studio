@@ -326,20 +326,14 @@ impl<'a> FnEmit<'a> {
         // De abajo arriba: argumentos salientes, derrames, variables y registros preservados.
         let spill_at = 4 * out_args;
         let mut at = spill_at + 4 * alloc.spills;
-        let used: HashSet<SlotId> = f
-            .insts()
-            .filter_map(|i| match i.inst.addr()?.base {
-                Base::Slot(s) => Some(s),
-                _ => None,
-            })
-            .collect();
-        let mut slot_at = Vec::new();
-        for (i, s) in f.slots.iter().enumerate() {
-            slot_at.push(at);
-            if used.contains(&i) {
-                at += 4 * s.words;
-            }
+        let used: BTreeSet<SlotId> = f.used_slots().collect();
+        let mut layout = Layout::default();
+        let mut slot_at = vec![at; f.slots.len()];
+        for i in used {
+            let Slot { words, life, .. } = f.slots[i];
+            slot_at[i] += 4 * layout.place(words, life, 0..u32::MAX).unwrap_or(0);
         }
+        at += 4 * layout.used();
         let mut saves = Vec::new();
         for r in (0..32u8).filter(|r| (alloc.used & SAVED) >> r & 1 == 1) {
             saves.push((r, at));
@@ -651,7 +645,7 @@ impl<'a> FnEmit<'a> {
                 let (base, off) = self.address(*addr, T6);
                 self.access("sw", s, base, off, T4);
             }
-            Inst::Call { dst, f, args } => {
+            Inst::Call { dst, f, args, .. } => {
                 let moves: Vec<(Place, Place)> = args
                     .iter()
                     .enumerate()

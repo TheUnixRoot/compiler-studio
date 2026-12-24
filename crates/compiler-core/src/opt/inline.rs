@@ -4,6 +4,10 @@ use super::MAX_IR;
 use crate::ir::*;
 use std::collections::BTreeSet;
 
+/// Palabras de pila que puede aportar una función al integrarla en otra recursiva, donde se
+/// reservan en cada nivel.
+const RECURSIVE_WORDS: u32 = 16;
+
 /// Una función se integra si tiene como mucho este tamaño, o si solo se llama una vez.
 const SMALL: usize = 24;
 const ONCE: usize = 200;
@@ -72,7 +76,7 @@ pub fn inline_all(m: &mut Module) -> u32 {
     if find_recursion(m).is_some() {
         return 0;
     }
-    inline(m, |_, _| true)
+    inline(m, |_, _, _| true)
 }
 
 pub fn inline_small(m: &mut Module) -> u32 {
@@ -82,12 +86,54 @@ pub fn inline_small(m: &mut Module) -> u32 {
             sites[g] += 1;
         }
     }
-    inline(m, move |g, size| {
-        size <= SMALL || sites[g] == 1 && size <= ONCE
+    let repeats = in_cycles(m);
+    inline(m, move |f, g, callee| {
+        let size = callee.size();
+        (size <= SMALL || sites[g] == 1 && size <= ONCE)
+            && !(repeats[f] && slot_words(callee) > RECURSIVE_WORDS)
     })
 }
 
-fn inline(m: &mut Module, wanted: impl Fn(usize, usize) -> bool) -> u32 {
+/// Funciones que pueden volver a llamarse a sí mismas, directamente o a través de otras.
+fn in_cycles(m: &Module) -> Vec<bool> {
+    let mut callers = vec![Vec::new(); m.fns.len()];
+    let mut out = vec![false; m.fns.len()];
+    for (f, func) in m.fns.iter().enumerate() {
+        for (g, _) in callees(func) {
+            callers[g].push(f);
+            out[g] |= g == f;
+        }
+    }
+    // Dos funciones se alcanzan mutuamente si, recorriendo las llamadas al revés desde la última en
+    // terminar, una lleva a la otra (Kosaraju).
+    let order = bottom_up(m).0;
+    // Las que no se alcanzan desde `main` no cuentan.
+    let mut seen = vec![true; m.fns.len()];
+    order.iter().for_each(|f| seen[*f] = false);
+    for root in order.into_iter().rev() {
+        let mut group = Vec::new();
+        let mut work = vec![root];
+        while let Some(f) = work.pop() {
+            if !std::mem::replace(&mut seen[f], true) {
+                group.push(f);
+                work.extend(&callers[f]);
+            }
+        }
+        if group.len() > 1 {
+            group.iter().for_each(|f| out[*f] = true);
+        }
+    }
+    out
+}
+
+/// Palabras de las variables que la función sigue teniendo en memoria.
+fn slot_words(f: &Func) -> u32 {
+    let used: BTreeSet<SlotId> = f.used_slots().collect();
+    used.iter().map(|s| f.slots[*s].words).sum()
+}
+
+/// Integra las llamadas de `f` a `g` para las que `wanted(f, g, cuerpo de g)`.
+fn inline(m: &mut Module, wanted: impl Fn(usize, usize, &Func) -> bool) -> u32 {
     let (order, cycles) = bottom_up(m);
     // Basta con no integrar las funciones a las que apunta una arista de retroceso.
     let recursive: BTreeSet<usize> = cycles.iter().map(|c| c.callee).collect();
@@ -95,11 +141,12 @@ fn inline(m: &mut Module, wanted: impl Fn(usize, usize) -> bool) -> u32 {
     let mut count = 0;
     for f in order {
         let mut at = 0;
-        // Los bloques nuevos se añaden al final y también se revisan.
+        // Los bloques nuevos se añaden al final y también se revisan. En cada uno se empieza por la
+        // última llamada: así lo que sigue se mueve una sola vez.
         while at < m.fns[f].blocks.len() {
-            let site = m.fns[f].blocks[at].insts.iter().position(|i| {
+            let site = m.fns[f].blocks[at].insts.iter().rposition(|i| {
                 matches!(&i.inst, Inst::Call { f: g, .. }
-                    if *g != f && !recursive.contains(g) && wanted(*g, m.fns[*g].size()))
+                    if *g != f && !recursive.contains(g) && wanted(f, *g, &m.fns[*g]))
             });
             let Some(i) = site else {
                 at += 1;
@@ -115,7 +162,6 @@ fn inline(m: &mut Module, wanted: impl Fn(usize, usize) -> bool) -> u32 {
             }
             splice(&mut m.fns[f], at, i, callee);
             count += 1;
-            at += 1;
         }
     }
     count
@@ -131,7 +177,7 @@ fn splice(f: &mut Func, block: BlockId, i: usize, callee: Func) {
     let mut rest = f.blocks[block].insts.split_off(i);
     let call = rest.remove(0);
     let line = call.line;
-    let Inst::Call { dst, args, .. } = call.inst else {
+    let Inst::Call { dst, args, at, .. } = call.inst else {
         return;
     };
     let old = &mut f.blocks[block];
@@ -150,8 +196,14 @@ fn splice(f: &mut Func, block: BlockId, i: usize, callee: Func) {
         });
     }
     f.blocks.push(after);
+    if !callee.slots.is_empty() {
+        delay(f, at, duration(&callee));
+    }
     f.regs.extend(callee.regs);
-    f.slots.extend(callee.slots);
+    f.slots.extend(callee.slots.into_iter().map(|s| Slot {
+        life: (s.life.0 + at, s.life.1 + at),
+        ..s
+    }));
     let shift = |o: &mut Operand| {
         if let Operand::Reg(r) = o {
             *r += reg0;
@@ -169,6 +221,9 @@ fn splice(f: &mut Func, block: BlockId, i: usize, callee: Func) {
                     _ => {}
                 }
             }
+            if let Inst::Call { at: t, .. } = &mut x.inst {
+                *t += at;
+            }
             x.inst.operands_mut(shift);
         }
         b.term.operands_mut(shift);
@@ -183,6 +238,32 @@ fn splice(f: &mut Func, block: BlockId, i: usize, callee: Func) {
             b.term = Term::Jump(cont);
         }
         f.blocks.push(b);
+    }
+}
+
+/// Duración de una función.
+fn duration(f: &Func) -> u64 {
+    let calls = f.insts().filter_map(|i| match i.inst {
+        Inst::Call { at, .. } => Some(at),
+        _ => None,
+    });
+    calls
+        .chain(f.slots.iter().map(|s| s.life.1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Hace sitio en `f`, detrás del instante `at`, para una llamada que dura `time`.
+fn delay(f: &mut Func, at: u64, time: u64) {
+    let shift = |t: &mut u64| *t += if *t > at { time } else { 0 };
+    for s in &mut f.slots {
+        shift(&mut s.life.0);
+        shift(&mut s.life.1);
+    }
+    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::Call { at, .. } = &mut i.inst {
+            shift(at);
+        }
     }
 }
 
