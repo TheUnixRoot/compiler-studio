@@ -139,6 +139,21 @@ pub fn compile(source: &str, target: TargetArch, level: u8) -> Compilation {
     done.unwrap_or_else(|| empty(vec![internal_error()]))
 }
 
+/// Código sin optimizar de un programa ya compilado, para medir el ahorro. Parte de su IR: no
+/// repite el análisis del fuente.
+pub fn baseline(c: &Compilation) -> Option<CompiledOutput> {
+    let (p, ir) = (c.program.as_ref()?, c.ir_before.as_ref()?);
+    let config = opt::Config {
+        level: 0,
+        no_calls: c.target.is_soft(),
+    };
+    on_big_stack(|| {
+        let mut m = ir.clone();
+        opt::optimize(&mut m, config);
+        backend::generate(&m, p, c.target, 0).ok()
+    })?
+}
+
 /// Ejecuta `f` en un hilo con pila suficiente. `None` si el hilo no se pudo crear o falló.
 pub(crate) fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Option<T> {
     std::thread::scope(|s| {

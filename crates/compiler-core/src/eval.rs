@@ -7,6 +7,7 @@ use crate::ast::BinOp;
 use crate::devices::{Devices, Outcome, Platform, PrintKind, Trap, TrapKind};
 use crate::sema::{fold_binary, fold_unary};
 use crate::tast::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Llamadas anidadas como máximo.
@@ -16,6 +17,8 @@ const STACK_WORDS: u64 = (1 << 20) / 4;
 /// Pila real que puede gastar el intérprete, que es recursivo.
 const HOST_STACK: usize = 256 << 20;
 const HOST_LIMIT: usize = HOST_STACK - (16 << 20);
+/// Cada cuántos pasos se mira si hay que parar.
+const CHECK_EVERY: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -57,6 +60,7 @@ type R<T> = Result<T, Stop>;
 
 struct Interp<'p> {
     p: &'p TProgram,
+    stop: &'p AtomicBool,
     consts: Vec<Value>,
     frames: Vec<Vec<Value>>,
     /// Palabras de pila que ocupa cada función.
@@ -64,6 +68,8 @@ struct Interp<'p> {
     stack: u64,
     steps: u64,
     max_steps: u64,
+    /// Paso en que toca volver a mirar `stop`.
+    next_check: u64,
     dev: Devices,
     /// Dirección de una variable local al empezar: mide la pila real consumida.
     anchor: usize,
@@ -72,6 +78,11 @@ struct Interp<'p> {
 
 /// Ejecuta el programa con un máximo de `max_steps` pasos.
 pub fn run(p: &TProgram, platform: Platform, max_steps: u64) -> Outcome {
+    run_until(p, platform, max_steps, &AtomicBool::new(false))
+}
+
+/// Como `run`, pero se detiene con `TimeLimit` poco después de que `stop` valga `true`.
+pub fn run_until(p: &TProgram, platform: Platform, max_steps: u64, stop: &AtomicBool) -> Outcome {
     let failed = || Outcome {
         ret: 0,
         trap: Some(Trap::new(TrapKind::StackOverflow)),
@@ -81,7 +92,7 @@ pub fn run(p: &TProgram, platform: Platform, max_steps: u64) -> Outcome {
     std::thread::scope(|s| {
         let t = std::thread::Builder::new()
             .stack_size(HOST_STACK)
-            .spawn_scoped(s, || run_here(p, platform, max_steps));
+            .spawn_scoped(s, || run_here(p, platform, max_steps, stop));
         match t {
             Ok(h) => h.join().unwrap_or_else(|_| failed()),
             Err(_) => failed(),
@@ -99,7 +110,7 @@ fn from_const(v: &ConstVal) -> Value {
     }
 }
 
-fn run_here(p: &TProgram, platform: Platform, max_steps: u64) -> Outcome {
+fn run_here(p: &TProgram, platform: Platform, max_steps: u64, stop: &AtomicBool) -> Outcome {
     let anchor = 0u8;
     let words = |f: &TFn| -> u64 {
         let locals = f.locals.iter().map(|l| p.types.weight(&l.ty));
@@ -107,12 +118,14 @@ fn run_here(p: &TProgram, platform: Platform, max_steps: u64) -> Outcome {
     };
     let mut it = Interp {
         p,
+        stop,
         consts: p.consts.iter().map(|c| from_const(&c.value)).collect(),
         frames: Vec::new(),
         frame_words: p.fns.iter().map(words).collect(),
         stack: 0,
         steps: 0,
         max_steps,
+        next_check: 0,
         dev: Devices::new(platform),
         anchor: std::ptr::addr_of!(anchor) as usize,
         line: 0,
@@ -149,6 +162,12 @@ impl<'p> Interp<'p> {
         self.steps += n;
         if self.steps > self.max_steps {
             return self.trap(TrapKind::StepLimit);
+        }
+        if self.steps >= self.next_check {
+            self.next_check = self.steps + CHECK_EVERY;
+            if self.stop.load(Ordering::Relaxed) {
+                return self.trap(TrapKind::TimeLimit);
+            }
         }
         Ok(())
     }

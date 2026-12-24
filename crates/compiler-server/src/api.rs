@@ -1,8 +1,8 @@
 //! API REST.
 
-use crate::report::{CompileReport, RunReport, MAX_CYCLES};
+use crate::report::{CompileReport, Limits, RunReport, MAX_CYCLES, MAX_TIME};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Json, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Json, Request as HttpRequest, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,11 +12,15 @@ use compiler_core::examples::EXAMPLES;
 use compiler_core::{compile, MAX_SOURCE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
 /// Escapar el fuente en JSON puede multiplicar su tamaño.
 const MAX_BODY: usize = 6 * MAX_SOURCE + 4096;
+/// Tiempo para recibir el cuerpo de una petición.
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const FILE: &str = "main.rs";
 
 /// Trabajos pesados a la vez: los demás esperan su turno.
@@ -105,27 +109,55 @@ fn default_level() -> u8 {
     2
 }
 
-type Body = Result<Json<Request>, JsonRejection>;
+/// Lee el cuerpo de la petición o explica por qué no sirve.
+async fn read(http: HttpRequest) -> Result<Request, Response> {
+    let body = Json::<Request>::from_request(http, &());
+    let Ok(body) = tokio::time::timeout(BODY_TIMEOUT, body).await else {
+        return Err(error(
+            StatusCode::REQUEST_TIMEOUT,
+            "la petición no ha llegado completa a tiempo",
+        ));
+    };
+    let why = match body {
+        Ok(Json(r)) => return Ok(r),
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(error(e.status(), "la petición es demasiado grande"));
+        }
+        Err(JsonRejection::MissingJsonContentType(_)) => {
+            "falta la cabecera `Content-Type: application/json`"
+        }
+        Err(JsonRejection::JsonSyntaxError(_)) => "el cuerpo no es JSON bien formado",
+        Err(JsonRejection::JsonDataError(_)) => {
+            "se espera un objeto con `source` y `target` (textos) y, si se quiere, \
+             `opt_level` (0, 1 o 2) y `max_cycles` (entero)"
+        }
+        Err(_) => "no se ha podido leer el cuerpo",
+    };
+    Err(error(
+        StatusCode::BAD_REQUEST,
+        format!("la petición no es válida: {why}"),
+    ))
+}
 
-/// Comprueba la petición y ejecuta `work` fuera de los hilos del servidor.
+/// Avisa al trabajo en curso cuando se descarta la petición: el cliente se ha ido.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Comprueba la petición y ejecuta `work` fuera de los hilos del servidor. `work` recibe un
+/// aviso que pasa a `true` si ya nadie espera el resultado.
 async fn heavy<T: Serialize + Send + 'static>(
     slots: Slots,
-    body: Body,
-    work: impl FnOnce(&Request, TargetArch) -> T + Send + 'static,
+    http: HttpRequest,
+    work: impl FnOnce(&Request, TargetArch, &AtomicBool) -> T + Send + 'static,
 ) -> Response {
-    let req = match body {
-        Ok(Json(r)) => r,
-        Err(e) => {
-            return match e.status() {
-                StatusCode::PAYLOAD_TOO_LARGE => {
-                    error(e.status(), "la petición es demasiado grande")
-                }
-                _ => error(
-                    StatusCode::BAD_REQUEST,
-                    format!("la petición no es válida: {}", e.body_text()),
-                ),
-            }
-        }
+    let req = match read(http).await {
+        Ok(r) => r,
+        Err(response) => return response,
     };
     let Some(target) = TargetArch::from_id(&req.target) else {
         let ids = TargetArch::ALL.map(TargetArch::id).join(", ");
@@ -137,15 +169,23 @@ async fn heavy<T: Serialize + Send + 'static>(
     if req.opt_level > 2 {
         return error(StatusCode::BAD_REQUEST, "`opt_level` debe ser 0, 1 o 2");
     }
+    if req.max_cycles.is_some_and(|n| n > MAX_CYCLES) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("`max_cycles` no puede pasar de {MAX_CYCLES}"),
+        );
+    }
     let Ok(slot) = slots.acquire_owned().await else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "el servidor se está cerrando",
         );
     };
+    let guard = StopOnDrop(Arc::default());
+    let stop = guard.0.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        work(&req, target)
+        work(&req, target, &stop)
     });
     match done.await {
         Ok(r) => Json(r).into_response(),
@@ -153,17 +193,21 @@ async fn heavy<T: Serialize + Send + 'static>(
     }
 }
 
-async fn compile_route(State(slots): State<Slots>, body: Body) -> Response {
-    heavy(slots, body, |r, target| {
+async fn compile_route(State(slots): State<Slots>, http: HttpRequest) -> Response {
+    heavy(slots, http, |r, target, _| {
         CompileReport::new(&compile(&r.source, target, r.opt_level), &r.source, FILE)
     })
     .await
 }
 
-async fn run_route(State(slots): State<Slots>, body: Body) -> Response {
-    heavy(slots, body, |r, target| {
-        let max = r.max_cycles.unwrap_or(MAX_CYCLES);
-        RunReport::new(&r.source, target, r.opt_level, max, FILE)
+async fn run_route(State(slots): State<Slots>, http: HttpRequest) -> Response {
+    heavy(slots, http, |r, target, stop| {
+        let limits = Limits {
+            cycles: r.max_cycles.unwrap_or(MAX_CYCLES),
+            time: MAX_TIME,
+            stop,
+        };
+        RunReport::new(&r.source, target, r.opt_level, FILE, &limits)
     })
     .await
 }

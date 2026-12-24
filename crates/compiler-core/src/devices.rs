@@ -50,6 +50,8 @@ pub enum TrapKind {
     DivisionByZero,
     StackOverflow,
     StepLimit,
+    /// Se agotó el tiempo real o quien pidió la ejecución ya no la espera.
+    TimeLimit,
     BadMmio,
     MemoryFault,
     IllegalInstruction,
@@ -62,6 +64,7 @@ impl TrapKind {
             TrapKind::DivisionByZero => "división por cero",
             TrapKind::StackOverflow => "desbordamiento de la pila",
             TrapKind::StepLimit => "se alcanzó el límite de pasos sin terminar",
+            TrapKind::TimeLimit => "se alcanzó el límite de tiempo sin terminar",
             TrapKind::BadMmio => "acceso a una dirección MMIO que no existe",
             TrapKind::MemoryFault => "acceso a memoria no válido",
             TrapKind::IllegalInstruction => "instrucción no válida",
@@ -69,7 +72,10 @@ impl TrapKind {
     }
     /// Depende de los recursos de cada motor y no del programa: no sirve para compararlos.
     pub fn is_resource(self) -> bool {
-        matches!(self, TrapKind::StackOverflow | TrapKind::StepLimit)
+        matches!(
+            self,
+            TrapKind::StackOverflow | TrapKind::StepLimit | TrapKind::TimeLimit
+        )
     }
 }
 
@@ -124,8 +130,12 @@ pub struct Devices {
     pub truncated: bool,
     /// Valores escritos en el puerto de salida de los *soft-cores*.
     port: Vec<u32>,
+    /// El último de ellos, aunque ya no quepa en `port`.
+    port_last: Option<u32>,
     pixels: Vec<u32>,
     committed: Option<Vec<u32>>,
+    /// Se ha dibujado algo desde el último `FB_COMMIT`.
+    drawn: bool,
     frames: u32,
     /// Se ha escrito en algún registro de la pantalla.
     pub screen_used: bool,
@@ -143,8 +153,10 @@ impl Devices {
             console: Vec::new(),
             truncated: false,
             port: Vec::new(),
+            port_last: None,
             pixels: Vec::new(),
             committed: None,
+            drawn: false,
             frames: 0,
             screen_used: false,
             gpio_used: false,
@@ -166,6 +178,9 @@ impl Devices {
     pub fn port(&self) -> &[u32] {
         &self.port
     }
+    pub fn port_last(&self) -> Option<u32> {
+        self.port_last
+    }
     pub fn frames(&self) -> u32 {
         self.frames
     }
@@ -184,8 +199,13 @@ impl Devices {
         Some(px)
     }
 
+    /// Bytes que aún caben en la consola.
+    pub fn console_room(&self) -> usize {
+        CONSOLE_LIMIT - self.console.len()
+    }
+
     fn push(&mut self, bytes: &[u8]) {
-        let room = CONSOLE_LIMIT - self.console.len();
+        let room = self.console_room();
         self.truncated |= bytes.len() > room;
         self.console
             .extend_from_slice(&bytes[..bytes.len().min(room)]);
@@ -198,8 +218,11 @@ impl Devices {
             PrintKind::Char => self.push(&[v as u8]),
             PrintKind::Raw => {}
         }
-        if self.platform == Platform::SoftCore && self.port.len() < PORT_LIMIT {
-            self.port.push(v);
+        if self.platform == Platform::SoftCore {
+            self.port_last = Some(v);
+            if self.port.len() < PORT_LIMIT {
+                self.port.push(v);
+            }
         }
     }
     pub fn print_bytes(&mut self, s: &[u8]) {
@@ -265,6 +288,7 @@ impl Devices {
         match addr {
             FB_BASE..FB_WIDTH => {
                 self.screen_used = true;
+                self.drawn = true;
                 self.pixels.resize(FB_PIXELS, 0);
                 if let Some(p) = self.pixels.get_mut(((addr - FB_BASE) / 4) as usize) {
                     *p = v;
@@ -272,13 +296,21 @@ impl Devices {
             }
             FB_CLEAR => {
                 self.screen_used = true;
-                self.pixels = vec![v; FB_PIXELS];
+                // Sin pedir memoria nueva: un programa puede hacerlo millones de veces.
+                self.drawn = true;
+                self.pixels.resize(FB_PIXELS, v);
+                self.pixels.fill(v);
             }
             FB_COMMIT => {
                 self.screen_used = true;
                 self.pixels.resize(FB_PIXELS, 0);
                 self.frames = self.frames.wrapping_add(1);
-                self.committed = Some(self.pixels.clone());
+                if self.drawn || self.committed.is_none() {
+                    self.committed
+                        .get_or_insert_with(Vec::new)
+                        .clone_from(&self.pixels);
+                    self.drawn = false;
+                }
             }
             UART_TX => {
                 if self.uart.len() < CONSOLE_LIMIT {
@@ -392,7 +424,7 @@ impl Outcome {
         let (d, o) = (&self.devices, &oracle.devices);
         let what = if d.console != o.console {
             "la consola"
-        } else if d.port != o.port {
+        } else if d.port != o.port || d.port_last != o.port_last {
             "el puerto de salida"
         } else if d.screen() != o.screen() || d.frames != o.frames {
             "la pantalla"
