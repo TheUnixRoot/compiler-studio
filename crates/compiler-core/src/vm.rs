@@ -8,6 +8,7 @@ use crate::backend::{AsmLine, CompiledOutput, TargetArch};
 use crate::devices::{Devices, Outcome, Platform, PrintKind, Trap, TrapKind, SOFT_IO, SOFT_OUTPUT};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Estado final de un procesador.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -23,10 +24,15 @@ pub struct RunResult {
 
 /// Ejecuta un programa compilado con un máximo de `max_cycles` ciclos (uno por instrucción).
 pub fn run(out: &CompiledOutput, max_cycles: u64) -> RunResult {
+    run_until(out, max_cycles, &AtomicBool::new(false))
+}
+
+/// Como `run`, pero se detiene con `TimeLimit` poco después de que `stop` valga `true`.
+pub fn run_until(out: &CompiledOutput, max_cycles: u64, stop: &AtomicBool) -> RunResult {
     let r = match out.target {
-        TargetArch::Rv32im => Rv32Vm::new(&out.lines).map(|vm| vm.run(max_cycles)),
-        TargetArch::MiniMips => MiniMipsVm::new(out).map(|vm| vm.run(max_cycles)),
-        TargetArch::MiniArm => MiniArmVm::new(out).map(|vm| vm.run(max_cycles)),
+        TargetArch::Rv32im => Rv32Vm::new(&out.lines).map(|vm| vm.run(max_cycles, stop)),
+        TargetArch::MiniMips => MiniMipsVm::new(out).map(|vm| vm.run(max_cycles, stop)),
+        TargetArch::MiniArm => MiniArmVm::new(out).map(|vm| vm.run(max_cycles, stop)),
     };
     let mut r = r.unwrap_or_else(|message| RunResult {
         outcome: Outcome {
@@ -44,6 +50,39 @@ pub fn run(out: &CompiledOutput, max_cycles: u64) -> RunResult {
         r.outcome.ret = 0;
     }
     r
+}
+
+/// Cada cuántos ciclos se mira si hay que parar.
+const CHECK_EVERY: u64 = 4096;
+
+struct Limits<'a> {
+    max: u64,
+    stop: &'a AtomicBool,
+    next_check: u64,
+}
+
+impl<'a> Limits<'a> {
+    fn new(max: u64, stop: &'a AtomicBool) -> Self {
+        Limits {
+            max,
+            stop,
+            next_check: 0,
+        }
+    }
+
+    /// ¿Hay que parar antes de ejecutar la siguiente instrucción?
+    fn reached(&mut self, cycles: u64) -> Option<Trap> {
+        if cycles >= self.max {
+            return Some(Trap::new(TrapKind::StepLimit));
+        }
+        if cycles >= self.next_check {
+            self.next_check = cycles + CHECK_EVERY;
+            if self.stop.load(Ordering::Relaxed) {
+                return Some(Trap::new(TrapKind::TimeLimit));
+            }
+        }
+        None
+    }
 }
 
 // --- RV32IM --------------------------------------------------------------------
@@ -114,6 +153,10 @@ pub struct Rv32Vm {
     pc: u32,
     stack: Vec<u8>,
     dev: Devices,
+    /// Dirección del mensaje de la rutina de división por cero, si el programa la lleva.
+    division_msg: Option<u32>,
+    /// Última cadena impresa.
+    printed: u32,
 }
 
 type Parse<T> = Result<T, String>;
@@ -236,6 +279,8 @@ impl Rv32Vm {
             pc: 0,
             stack: vec![0; STACK_SIZE as usize],
             dev: Devices::new(Platform::Soc),
+            division_msg: labels.get("panic_division_msg").copied(),
+            printed: 0,
         };
         // Segunda pasada: instrucciones y datos.
         let mut at = 0usize;
@@ -319,13 +364,13 @@ impl Rv32Vm {
             let i = (addr - stack) as usize;
             return Ok(&mut self.stack[i..i + 4]);
         }
+        // Un marco enorme puede dejar `sp` muy por debajo de la pila, incluso sobre los datos.
+        if !(stack..=STACK_TOP).contains(&self.regs[2]) {
+            return fault(TrapKind::StackOverflow);
+        }
         let i = addr.wrapping_sub(DATA) as usize;
         if i + 4 <= self.data.len() {
             return Ok(&mut self.data[i..i + 4]);
-        }
-        // Justo debajo de la pila: se ha desbordado.
-        if addr < stack && addr >= stack - (1 << 24) {
-            return fault(TrapKind::StackOverflow);
         }
         fault(TrapKind::MemoryFault)
     }
@@ -338,19 +383,26 @@ impl Rv32Vm {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn string(&self, addr: u32) -> Vec<u8> {
+    /// Imprime la cadena terminada en cero que empieza en `addr`.
+    fn print_string(&mut self, addr: u32) {
         let from = addr.wrapping_sub(DATA) as usize;
         let bytes = self.data.get(from..).unwrap_or(&[]);
-        bytes.iter().copied().take_while(|b| *b != 0).collect()
+        // Un byte más de los que caben basta para saber que se recorta. Con la consola llena
+        // no se recorre la cadena: cuesta un solo ciclo, por larga que sea.
+        let bytes = &bytes[..bytes.len().min(self.dev.console_room() + 1)];
+        let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        self.dev.print_bytes(&bytes[..len]);
+        self.printed = addr;
     }
 
-    pub fn run(mut self, max_cycles: u64) -> RunResult {
+    pub fn run(mut self, max_cycles: u64, stop: &AtomicBool) -> RunResult {
         self.pc = self.entry;
         self.regs[2] = STACK_TOP - 16;
+        let mut limits = Limits::new(max_cycles, stop);
         let mut cycles = 0;
         let end = loop {
-            if cycles >= max_cycles {
-                break Err(Trap::new(TrapKind::StepLimit));
+            if let Some(t) = limits.reached(cycles) {
+                break Err(t);
             }
             cycles += 1;
             match self.step(&mut cycles) {
@@ -443,19 +495,14 @@ impl Rv32Vm {
                 let a0 = r(10);
                 match r(17) {
                     1 => self.dev.print(PrintKind::Int, a0),
-                    4 => {
-                        let s = self.string(a0);
-                        self.dev.print_bytes(&s);
-                    }
+                    4 => self.print_string(a0),
                     10 => return Ok(Some(a0 as i32)),
                     11 => self.dev.print(PrintKind::Char, a0),
                     34 => self.dev.print(PrintKind::Hex, a0),
                     93 => {
-                        // Solo lo usan las rutinas de pánico: el mensaje dice cuál.
-                        let text = self.dev.console();
-                        let division =
-                            text.ends_with(&crate::devices::panic_text(TrapKind::DivisionByZero));
-                        return Err(Trap::new(if division {
+                        // Solo lo usan las rutinas de pánico: su mensaje dice cuál. La consola no
+                        // sirve para saberlo porque puede estar recortada.
+                        return Err(Trap::new(if self.division_msg == Some(self.printed) {
                             TrapKind::DivisionByZero
                         } else {
                             TrapKind::IndexOutOfBounds
@@ -684,13 +731,15 @@ impl Soft {
     fn run(
         mut self,
         max: u64,
+        stop: &AtomicBool,
         regs: &mut [u32],
         step: fn(&mut Soft, &mut [u32]) -> Result<u32, Trap>,
     ) -> (Option<Trap>, u64, Soft) {
+        let mut limits = Limits::new(max, stop);
         let mut cycles = 0;
         let trap = loop {
-            if cycles >= max {
-                break Some(Trap::new(TrapKind::StepLimit));
+            if let Some(t) = limits.reached(cycles) {
+                break Some(t);
             }
             cycles += 1;
             let line = self.info.get(self.pc as usize / 4).map_or(0, |i| i.0);
@@ -730,9 +779,9 @@ impl MiniMipsVm {
         Soft::new(out).map(|s| MiniMipsVm { s })
     }
 
-    pub fn run(self, max_cycles: u64) -> RunResult {
+    pub fn run(self, max_cycles: u64, stop: &AtomicBool) -> RunResult {
         let mut regs = [0; 32];
-        let (trap, steps, s) = self.s.run(max_cycles, &mut regs, Self::step);
+        let (trap, steps, s) = self.s.run(max_cycles, stop, &mut regs, Self::step);
         finish(trap, steps, s, &MIPS_NAMES, &regs, regs[2])
     }
 
@@ -793,10 +842,10 @@ impl MiniArmVm {
         Soft::new(out).map(|s| MiniArmVm { s })
     }
 
-    pub fn run(self, max_cycles: u64) -> RunResult {
+    pub fn run(self, max_cycles: u64, stop: &AtomicBool) -> RunResult {
         // El último hueco guarda el indicador Z.
         let mut regs = [0; 17];
-        let (trap, steps, s) = self.s.run(max_cycles, &mut regs, Self::step);
+        let (trap, steps, s) = self.s.run(max_cycles, stop, &mut regs, Self::step);
         regs[15] = s.pc;
         finish(trap, steps, s, &ARM_NAMES, &regs[..16], regs[0])
     }

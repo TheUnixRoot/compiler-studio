@@ -1,6 +1,7 @@
 //! Línea de órdenes: `serve`, `compile`, `run`, `examples` y `healthcheck`.
 
-use crate::report::{CompileReport, RunReport, MAX_CYCLES};
+use crate::report::{CompileReport, Limits, RunReport, MAX_CYCLES, MAX_TIME};
+use crate::texts::io_cause;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use compiler_core::backend::TargetArch;
 use compiler_core::devices::Verdict;
@@ -8,7 +9,8 @@ use compiler_core::examples::{self, EXAMPLES};
 use compiler_core::{compile, MAX_SOURCE};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// Código de salida: el programa Mini-Rust no compila.
@@ -48,16 +50,19 @@ pub enum Command {
     /// Comprueba que el servidor local responde
     #[command(hide = true)]
     Healthcheck {
-        #[arg(long, default_value_t = 8080)]
+        /// Puerto del servidor
+        #[arg(long, value_name = "PUERTO", default_value_t = 8080, value_parser = port)]
         port: u16,
     },
 }
 
 #[derive(Args, Clone)]
 pub struct ServeArgs {
-    #[arg(long, default_value = "0.0.0.0")]
+    /// Dirección en la que escucha; `127.0.0.1` solo admite conexiones de esta máquina
+    #[arg(long, value_name = "DIRECCIÓN", default_value = "0.0.0.0")]
     pub host: String,
-    #[arg(long, default_value_t = 8080)]
+    /// Puerto en el que escucha
+    #[arg(long, value_name = "PUERTO", default_value_t = 8080, value_parser = port)]
     pub port: u16,
     /// Abre el navegador
     #[arg(long)]
@@ -97,10 +102,11 @@ pub enum Emit {
 pub struct Common {
     /// Fichero `.rs`, `-` para la entrada estándar o `example:01`
     pub archivo: String,
-    #[arg(long, short, value_enum)]
+    /// Procesador de destino
+    #[arg(long, short, value_name = "DESTINO", value_enum)]
     pub target: Target,
-    /// Nivel de optimización
-    #[arg(short = 'O', long = "opt", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=2))]
+    /// Nivel de optimización: 0, 1 o 2
+    #[arg(short = 'O', long = "opt", value_name = "NIVEL", default_value_t = 2, value_parser = level)]
     pub level: u8,
 }
 
@@ -108,10 +114,11 @@ pub struct Common {
 pub struct CompileArgs {
     #[command(flatten)]
     pub common: Common,
-    #[arg(long, value_enum, default_value = "asm")]
+    /// Qué se escribe
+    #[arg(long, value_name = "FORMATO", value_enum, default_value = "asm")]
     pub emit: Emit,
     /// Fichero de salida; por defecto, la salida estándar
-    #[arg(short)]
+    #[arg(short, value_name = "FICHERO")]
     pub output: Option<PathBuf>,
 }
 
@@ -122,10 +129,31 @@ pub struct RunArgs {
     /// Falla si el resultado no coincide con el intérprete de referencia
     #[arg(long)]
     pub verify: bool,
+    /// Escribe el informe completo en JSON
     #[arg(long)]
     pub json: bool,
-    #[arg(long, default_value_t = MAX_CYCLES)]
+    /// Ciclos que se simulan como mucho; no puede pasar del valor por defecto
+    #[arg(long, value_name = "CICLOS", default_value_t = MAX_CYCLES, value_parser = max_cycles)]
     pub max_cycles: u64,
+}
+
+fn port(s: &str) -> Result<u16, String> {
+    s.parse()
+        .map_err(|_| "debe ser un número entre 0 y 65535".to_owned())
+}
+
+fn level(s: &str) -> Result<u8, String> {
+    match s {
+        "0" => Ok(0),
+        "1" => Ok(1),
+        "2" => Ok(2),
+        _ => Err("debe ser 0, 1 o 2".to_owned()),
+    }
+}
+
+fn max_cycles(s: &str) -> Result<u64, String> {
+    let n = s.parse().ok().filter(|n| *n <= MAX_CYCLES);
+    n.ok_or_else(|| format!("debe ser un número entre 0 y {MAX_CYCLES}"))
 }
 
 /// Nombre para los diagnósticos y código fuente.
@@ -144,7 +172,7 @@ fn read_source(name: &str) -> Result<(String, String), String> {
     } else {
         std::fs::File::open(name).and_then(|f| f.take(limit).read_to_end(&mut bytes))
     };
-    read.map_err(|e| format!("no se puede leer {name}: {e}"))?;
+    read.map_err(|e| format!("no se puede leer {name}: {}", io_cause(&e)))?;
     if bytes.len() > MAX_SOURCE {
         return Err(format!(
             "{name} supera el límite de {} KiB",
@@ -157,7 +185,25 @@ fn read_source(name: &str) -> Result<(String, String), String> {
 }
 
 fn io_error(e: std::io::Error) -> String {
-    format!("no se puede escribir la salida: {e}")
+    format!("no se puede escribir la salida: {}", io_cause(&e))
+}
+
+/// Escribe los diagnósticos. Que no se pueda no cambia el resultado de la compilación.
+fn show_diagnostics(rendered: &str) {
+    let _ = std::io::stderr().write_all(rendered.as_bytes());
+}
+
+fn write_file(path: &Path, text: &str, input: &str) -> Result<(), String> {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    // `-` y `example:01` no son ficheros aunque exista uno con ese nombre.
+    let from_file = input != "-" && !input.starts_with("example:");
+    if from_file && real(path).is_some_and(|p| Some(p) == real(Path::new(input))) {
+        return Err(format!(
+            "la salida sobrescribiría el propio fuente, {input}; elige otro nombre con -o"
+        ));
+    }
+    std::fs::write(path, text)
+        .map_err(|e| format!("no se puede escribir {}: {}", path.display(), io_cause(&e)))
 }
 
 fn to_json(v: &impl serde::Serialize) -> Result<String, String> {
@@ -170,7 +216,7 @@ pub fn compile_file(a: &CompileArgs, out: &mut dyn Write) -> Result<u8, String> 
     let c = compile(&source, a.common.target.into(), a.common.level);
     let report = CompileReport::new(&c, &source, &file);
     if a.emit != Emit::Json {
-        eprint!("{}", report.rendered);
+        show_diagnostics(&report.rendered);
     }
     let ok = report.ok;
     let text = match a.emit {
@@ -183,8 +229,7 @@ pub fn compile_file(a: &CompileArgs, out: &mut dyn Write) -> Result<u8, String> 
         )?,
     };
     match &a.output {
-        Some(path) => std::fs::write(path, text)
-            .map_err(|e| format!("no se puede escribir {}: {e}", path.display()))?,
+        Some(path) => write_file(path, &text, &a.common.archivo)?,
         None => out.write_all(text.as_bytes()).map_err(io_error)?,
     }
     Ok(if ok { 0 } else { EXIT_COMPILE })
@@ -193,11 +238,16 @@ pub fn compile_file(a: &CompileArgs, out: &mut dyn Write) -> Result<u8, String> 
 pub fn run_file(a: &RunArgs, out: &mut dyn Write) -> Result<u8, String> {
     let (file, source) = read_source(&a.common.archivo)?;
     let target = a.common.target.into();
-    let r = RunReport::new(&source, target, a.common.level, a.max_cycles, &file);
+    let limits = Limits {
+        cycles: a.max_cycles,
+        time: MAX_TIME,
+        stop: &AtomicBool::new(false),
+    };
+    let r = RunReport::new(&source, target, a.common.level, &file, &limits);
     if a.json {
         out.write_all(to_json(&r)?.as_bytes()).map_err(io_error)?;
     } else {
-        eprint!("{}", r.rendered);
+        show_diagnostics(&r.rendered);
         if r.ok {
             summary(&r, out).map_err(io_error)?;
         }
@@ -293,6 +343,9 @@ pub fn healthcheck(port: u16) -> Result<u8, String> {
             "respuesta inesperada: {}",
             r.lines().next().unwrap_or("(vacía)")
         )),
-        Err(e) => Err(format!("el servidor no responde en el puerto {port}: {e}")),
+        Err(e) => Err(format!(
+            "el servidor no responde en el puerto {port}: {}",
+            io_cause(&e)
+        )),
     }
 }

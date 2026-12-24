@@ -6,11 +6,16 @@ use compiler_core::devices::{Trap, Verdict};
 use compiler_core::diag::Diagnostic;
 use compiler_core::opt::OptStats;
 use compiler_core::sema::BorrowReport;
-use compiler_core::{compile, eval, ir, vm, Compilation};
+use compiler_core::{baseline, compile, eval, ir, vm, Compilation};
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::Duration;
 
 /// Ciclos que se simulan como mucho.
 pub const MAX_CYCLES: u64 = 50_000_000;
+/// Tiempo real que puede durar una ejecución.
+pub const MAX_TIME: Duration = Duration::from_secs(20);
 /// Pasos del intérprete de referencia, que avanza más por paso que el emulador por ciclo.
 const MAX_ORACLE_STEPS: u64 = 30_000_000;
 
@@ -61,9 +66,7 @@ impl CompileReport {
             let soft = c.target.is_soft();
             let baseline = match c.level {
                 0 => Some(o.stats.instructions),
-                _ => compile(source, c.target, 0)
-                    .output
-                    .map(|b| b.stats.instructions),
+                _ => baseline(c).map(|b| b.stats.instructions),
             };
             Stats {
                 code: o.stats.clone(),
@@ -140,12 +143,22 @@ pub struct RunReport {
     pub gpio: Option<Gpio>,
     /// Valores escritos en el puerto de salida de los *soft-cores*.
     pub port: Vec<u32>,
+    /// El último valor del puerto, que `port` puede no contener: solo guarda los primeros.
+    pub port_last: Option<u32>,
     pub uart: String,
     pub stats: Option<CodeStats>,
 }
 
+/// Hasta dónde puede llegar una ejecución.
+pub struct Limits<'a> {
+    pub cycles: u64,
+    pub time: Duration,
+    /// Al ponerlo a `true` desde otro hilo, la ejecución se detiene enseguida.
+    pub stop: &'a AtomicBool,
+}
+
 impl RunReport {
-    pub fn new(source: &str, target: TargetArch, level: u8, max_cycles: u64, file: &str) -> Self {
+    pub fn new(source: &str, target: TargetArch, level: u8, file: &str, limits: &Limits) -> Self {
         let c = compile(source, target, level);
         let mut r = RunReport {
             ok: false,
@@ -166,15 +179,25 @@ impl RunReport {
             frames: 0,
             gpio: None,
             port: Vec::new(),
+            port_last: None,
             uart: String::new(),
             stats: None,
         };
         if let (Some(p), Some(out)) = (&c.program, &c.output) {
             // El intérprete y el emulador no comparten nada: se ejecutan a la vez.
+            let stop = limits.stop;
             let (oracle, run) = std::thread::scope(|s| {
-                let run = s.spawn(|| vm::run(out, max_cycles.min(MAX_CYCLES)));
-                let oracle = eval::run(p, target.platform(), MAX_ORACLE_STEPS);
-                (oracle, run.join())
+                let (done, finished) = channel::<()>();
+                s.spawn(move || {
+                    if finished.recv_timeout(limits.time) == Err(RecvTimeoutError::Timeout) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                });
+                let run = s.spawn(|| vm::run_until(out, limits.cycles, stop));
+                let oracle = eval::run_until(p, target.platform(), MAX_ORACLE_STEPS, stop);
+                let run = run.join();
+                drop(done);
+                (oracle, run)
             });
             if let Ok(run) = run {
                 r.fill(run, &oracle, out.returns);
@@ -215,6 +238,7 @@ impl RunReport {
         });
         // La consola ya muestra los valores; con un bucle largo serían demasiados.
         self.port = d.port().iter().copied().take(256).collect();
+        self.port_last = d.port_last();
         self.uart = d.uart();
         // El emulador no conoce la línea de un pánico, pero el intérprete sí.
         self.trap = run.outcome.trap.map(|mut t| {

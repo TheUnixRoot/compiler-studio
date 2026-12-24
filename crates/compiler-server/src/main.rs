@@ -2,20 +2,32 @@
 
 use clap::Parser;
 use compiler_server::cli::{self, Cli, Command, ServeArgs, EXIT_USAGE};
+use compiler_server::serve::IDLE_TIMEOUT;
+use compiler_server::texts;
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
-/// Tiempo que se espera a las peticiones en curso al cerrar.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Como `eprintln!`, pero sin `panic` si no se puede escribir.
+fn complain(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
     let stdout = std::io::stdout();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) if e.use_stderr() => {
+            complain(&format!("Error: {}", texts::usage(&e)));
+            return ExitCode::from(EXIT_USAGE);
+        }
+        // `--help` y `--version` también llegan como errores.
+        Err(e) => {
+            let _ = write!(stdout.lock(), "{}", texts::help(&e.render().to_string()));
+            return ExitCode::SUCCESS;
+        }
+    };
     let result = match cli.command {
         Some(Command::Compile(args)) => cli::compile_file(&args, &mut stdout.lock()),
         Some(Command::Run(args)) => cli::run_file(&args, &mut stdout.lock()),
@@ -35,7 +47,7 @@ fn main() -> ExitCode {
             let result = serve(args, true);
             if cfg!(windows) && std::io::stdin().is_terminal() {
                 if let Err(e) = &result {
-                    eprintln!("Error: {e}\nPulsa Intro para cerrar.");
+                    complain(&format!("Error: {e}\nPulsa Intro para cerrar."));
                     let _ = std::io::stdin().read_line(&mut String::new());
                     return ExitCode::from(EXIT_USAGE);
                 }
@@ -46,7 +58,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("Error: {e}");
+            complain(&format!("Error: {e}"));
             ExitCode::from(EXIT_USAGE)
         }
     }
@@ -56,12 +68,17 @@ fn serve(args: ServeArgs, try_next_ports: bool) -> Result<u8, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("no se pudo iniciar el entorno asíncrono: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "no se pudo iniciar el entorno asíncrono: {}",
+                texts::io_cause(&e)
+            )
+        })?;
     runtime.block_on(async {
         let listener = bind(&args, try_next_ports).await?;
         let addr = listener
             .local_addr()
-            .map_err(|e| format!("dirección local desconocida: {e}"))?;
+            .map_err(|e| format!("dirección local desconocida: {}", texts::io_cause(&e)))?;
         let url = browser_url(addr);
         // Una sola línea fácil de analizar por scripts, con volcado inmediato.
         // Que no se pueda escribir no impide servir.
@@ -74,19 +91,9 @@ fn serve(args: ServeArgs, try_next_ports: bool) -> Result<u8, String> {
         if args.open {
             open_browser(&url);
         }
-        let stop = Arc::new(Notify::new());
-        let notified = stop.clone();
-        let server = axum::serve(listener, compiler_server::app())
-            .with_graceful_shutdown(async move { notified.notified().await });
-        tokio::select! {
-            r = async { server.await } => r.map_err(|e| format!("el servidor se detuvo: {e}")),
-            // Lo que esté a medias tiene un margen; un cliente colgado no impide salir.
-            () = async {
-                shutdown().await;
-                stop.notify_one();
-                tokio::time::sleep(SHUTDOWN_GRACE).await;
-            } => Ok(()),
-        }
+        let app = compiler_server::app();
+        compiler_server::serve::serve(listener, app, IDLE_TIMEOUT, shutdown()).await;
+        Ok::<(), String>(())
     })?;
     // Una simulación en curso no debe retrasar la salida.
     runtime.shutdown_background();
@@ -104,7 +111,11 @@ async fn bind(args: &ServeArgs, try_next_ports: bool) -> Result<TcpListener, Str
         match TcpListener::bind((args.host.as_str(), port)).await {
             Ok(l) => return Ok(l),
             Err(e) => {
-                error = format!("no se puede escuchar en {}:{port}: {e}", args.host);
+                error = format!(
+                    "no se puede escuchar en {}:{port}: {}",
+                    args.host,
+                    texts::io_cause(&e)
+                );
             }
         }
     }
@@ -141,7 +152,7 @@ fn open_browser(url: &str) {
         .stderr(Stdio::null())
         .spawn();
     if spawned.is_err() {
-        eprintln!("No se pudo abrir el navegador; visita {url}");
+        complain(&format!("No se pudo abrir el navegador; visita {url}"));
     }
 }
 
