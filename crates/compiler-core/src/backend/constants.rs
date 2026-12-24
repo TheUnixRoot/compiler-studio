@@ -135,4 +135,14 @@ mod tests {
         assert_eq!(Plans::default().plan(1079, false).len(), 5);
         assert_eq!(Plans::default().plan(1 << 16, true).len(), 3);
     }
+
+    #[test]
+    fn las_busquedas_se_comparten() {
+        let mut plans = Plans::default();
+        for i in 0..5000 {
+            let v = 100_000 + 7 * i;
+            assert_eq!(value(&plans.plan(v, false)), v);
+        }
+        assert!(plans.0.len() < 3 * 5000, "{}", plans.0.len());
+    }
 }
