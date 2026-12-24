@@ -1044,15 +1044,6 @@ impl<'s, 'a> FnCx<'s, 'a> {
         Err(Box::new(error(e.span)))
     }
 
-    /// Valor de un operando aritmético: Rust admite `r + 1` y `-r` con `r: &i32`, pero no con
-    /// `r: &mut i32`.
-    fn operand(&mut self, e: TExpr) -> TExpr {
-        match self.shallow(&e.ty) {
-            Ty::Ref(false, _) => self.deref_number(e),
-            _ => e,
-        }
-    }
-
     /// Cómo leer el escalar al que apunta `e`, para los sitios donde hay que escribir el `*`.
     fn deref_hint(&self, e: &TExpr) -> Option<String> {
         let Ty::Ref(_, t) = self.shallow(&e.ty) else {
@@ -1074,9 +1065,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
         })
     }
 
-    /// Lee el número al que apunta una referencia.
-    fn deref_number(&mut self, e: TExpr) -> TExpr {
-        let Ty::Ref(m, t) = self.shallow(&e.ty) else {
+    /// Valor de un operando: Rust admite `r + 1` y `-r` con `r: &i32`, pero no con `r: &mut i32`.
+    fn operand(&self, e: TExpr) -> TExpr {
+        let Ty::Ref(false, t) = self.shallow(&e.ty) else {
             return e;
         };
         if !t.is_number() {
@@ -1088,7 +1079,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
             return e;
         };
         p.proj.push(Proj {
-            kind: ProjKind::Deref(m),
+            kind: ProjKind::Deref(false),
             ty: ty.clone(),
         });
         p.ty = ty.clone();
@@ -1196,10 +1187,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
             x = self.operand(x);
         }
         let mut y = self.expr(b, (!shift).then_some(&x.ty));
-        if !cmp {
-            y = self.operand(y);
-        } else if self.comparable(op, &x.ty, &y.ty) {
-            (x, y) = (self.deref_number(x), self.deref_number(y));
+        // Dos referencias se comparan por el valor apuntado; una referencia y un entero, no.
+        let is_ref = |e: &TExpr| matches!(self.shallow(&e.ty), Ty::Ref(..));
+        if !cmp || is_ref(&x) && is_ref(&y) {
+            (x, y) = (self.operand(x), self.operand(y));
         }
         let xt = x.ty.clone();
         let deref = self.deref_hint(&x).or_else(|| self.deref_hint(&y));
@@ -1211,14 +1202,6 @@ impl<'s, 'a> FnCx<'s, 'a> {
             kind: TExprKind::Binary(op, Box::new(x), Box::new(y)),
             ty,
             span,
-        }
-    }
-
-    /// Dos referencias se comparan por el valor apuntado; una referencia y un entero, no.
-    fn comparable(&self, op: BinOp, a: &Ty, b: &Ty) -> bool {
-        match (self.shallow(a), self.shallow(b)) {
-            (Ty::Ref(m, _), Ty::Ref(n, _)) => m == n || matches!(op, BinOp::Eq | BinOp::Ne),
-            _ => false,
         }
     }
 
@@ -2217,11 +2200,12 @@ impl<'s, 'a> FnCx<'s, 'a> {
     }
 }
 
-/// Literal sin sufijo, quizá con `-` o `!` delante.
+/// Literal sin sufijo, quizá con `-` o `!` delante o al final de un bloque.
 fn is_int_literal(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_, None) => true,
         ExprKind::Unary(_, a) => is_int_literal(a),
+        ExprKind::Block(b) => b.tail.as_ref().is_some_and(|e| is_int_literal(e)),
         _ => false,
     }
 }

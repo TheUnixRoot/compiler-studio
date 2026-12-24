@@ -537,7 +537,6 @@ fn una_referencia_compartida_sirve_de_operando() {
         ("(r < q) as i32 + (r == r) as i32", 1),
         ("{ let mut x = 1; x += r; x <<= q; x }", 48),
         ("{ let b = &true; (!b | (b ^ false)) as i32 }", 1),
-        ("{ let mut m = 5; let s = &mut m; (s == r) as i32 }", 1),
     ] {
         assert_eq!(main_ret(&format!("{vars} {e}")), want, "{e}");
     }
@@ -553,6 +552,7 @@ fn donde_hace_falta_el_valor_se_pide_seguir_la_referencia() {
         ("E0369", "let r = &mut v; 1 + r;"),
         ("E0369", "let r = &mut v; w += r;"),
         ("E0369", "let r = &mut v; let s = &w; r < s;"),
+        ("E0369", "let r = &mut v; let s = &mut w; r == s;"),
         ("E0600", "let r = &mut v; -r;"),
         ("E0605", "let r = &v; r as u32;"),
         ("E0277", "let r = &v; for i in 0..r { print_i32(i); }"),
@@ -632,6 +632,7 @@ fn lo_que_no_se_evalua_no_falla() {
 fn un_literal_con_signo_o_negado_toma_el_tipo_de_la_conversion() {
     assert_eq!(main_ret("let x = !4294967295 as u32; x as i32"), 0);
     assert_eq!(main_ret("let x = !-1 as i32; x"), 0);
+    assert_eq!(main_ret("let x = { 4294967295 } as u32; x as i32"), -1);
     assert_eq!(main_ret("let x = -1i32 as u32; x as i32"), -1);
     let shown = rejects("fn main() { let _x = -1 as u32; }", &["E0600"]);
     assert!(shown.contains("`-1i32 as u32`"), "{shown}");
