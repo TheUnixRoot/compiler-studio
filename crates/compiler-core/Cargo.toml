@@ -1,0 +1,16 @@
+[package]
+name = "compiler-core"
+description = "Compilador de Mini-Rust (no_std) a RV32IM, Mini-MIPS32 y Mini-ARM32"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+# STATE — compiler-studio
+
+> Leer este fichero al iniciar cualquier sesión y continuar donde se quedó.
+
+## Hitos
+
+| Hito | Estado |
+|------|--------|
+| H0 Workspace | hecho |
+| H1 Frontend + oráculo | en curso |
+| H2 IR + optimizador | pendiente |
+| H3 Backends + VMs + invariante de oro | pendiente |
+| H4 Servidor + API + CLI | pendiente |
+| H5 Web | pendiente |
+| H6 Empaquetado y CI | pendiente |
+| H7 Revisión adversarial + README | pendiente |
+
+## Decisiones de diseño
+
+- **Destinos reales consultados** (repos públicos del mismo autor): `risc-v` (= `rv32-studio`) y
+  `fpga-studio`. Codificaciones, mapa MMIO, `ecall` y límites salen de su código, no de memoria.
+- **Aritmética**: `+ - *` y negación envuelven módulo 2^32 (como Rust en `--release`); los
+  desplazamientos usan los 5 bits bajos; `i32::MIN / -1 = i32::MIN` y su resto 0 (como `RV32M`).
+- **Errores de ejecución** (índice fuera de rango, división por cero): los tres backends emiten la
+  comprobación y saltan a `panic_indice` / `panic_division`; el oráculo da el mismo tipo de error.
+- **Mini Borrow Checker léxico**: un préstamo guardado en una variable dura hasta el final del ámbito
+  de esa variable (más estricto que NLL). Los arrays son `Move` aunque su elemento sea `Copy`.
+- **IR** no SSA con registros virtuales; invariante: todo uso está dominado por alguna definición.
+- **Soft-cores**: todo se integra en `main`, sin pila; variables en memoria con dirección estática en
+  `dmem`, evitando `0xF0–0xFF` (E/S). MIPS no usa `BNE` ni ARM usa `BMI`/`SUBS`, aunque el hardware
+  los tenga: la especificación restringe el repertorio.
+- **Valor de retorno de `main`**: `a0` / `$v0` / `r0` al terminar.

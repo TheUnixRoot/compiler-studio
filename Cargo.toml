@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/compiler-core", "crates/compiler-server"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+compiler-core = { path = "crates/compiler-core" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Prohibido en código de producción; los tests lo permiten vía clippy.toml.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Las suites diferenciales ejecutan millones de instrucciones simuladas.
+[profile.test]
+opt-level = 1
