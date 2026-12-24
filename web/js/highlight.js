@@ -6,7 +6,7 @@ const span = (c, s) => `<span class="${c}">${esc(s)}</span>`;
 const KEYWORDS = new Set("as break const continue else enum false fn for if impl in let loop match mut pub ref return self static struct true use while".split(" "));
 const TYPES = new Set("i32 u32 bool str Self".split(" "));
 const INTRINSICS = new Set("print_i32 print_hex print_char print_str mmio_read mmio_write".split(" "));
-const RUST = /(\/\/.*)|(\/\*)|("(?:[^"\\]|\\.)*(?:"|$))|('(?:[^'\\]|\\.[^']*)')|(#!?\[[^\]]*\]?)|(\b\d\w*)|([\p{L}_][\p{L}\p{N}_]*)/gu;
+const RUST = /(\/\/.*)|(\/\*)|("(?:[^"\\]|\\.)*(?:"|\\?$))|('(?:[^'\\]|\\.[^']*)')|(#!?\[[^\]]*\]?)|(\b\d\w*)|([\p{L}_][\p{L}\p{N}_]*)/gu;
 
 /** HTML de cada línea del fuente. Los comentarios de bloque se anidan y ocupan varias líneas. */
 export function rust(source) {

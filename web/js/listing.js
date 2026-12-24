@@ -92,7 +92,7 @@ export function showIr(r, colors) {
 }
 
 export function copyOutput(r) {
-  if (!r?.ok) return toast("No hay nada que copiar: corrige antes los errores");
+  if (!r.ok) return toast("No hay nada que copiar: corrige antes los errores");
   const where = {
     rv32im: "pégalo en el editor de rv32-studio y ejecútalo",
     "mini-mips": "en fpga-studio, ejemplo 05 (Mini-MIPS32), pestaña «Programa BRAM»",

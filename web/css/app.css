@@ -90,6 +90,7 @@ main { --left: 46%; flex: 1; min-height: 0; display: grid; grid-template-columns
 .problem:hover { background: var(--raised); }
 .problem .code { font-weight: 600; color: var(--bad); } .problem.warning .code { color: var(--warn); }
 .problem pre { margin: 6px 0; padding: 8px 10px; overflow-x: auto; border-radius: 6px; background: var(--bg); font: 12px/1.5 var(--mono); }
+.problem pre .lead { visibility: hidden; }
 .problem pre .caret { color: var(--bad); } .problem.warning pre .caret { color: var(--warn); } .problem pre .side { color: #58a6ff; }
 .problem .hint::before { content: "Pista: "; font-weight: 600; color: var(--good); }
 .fix { margin: 0 12px 10px; }
@@ -138,8 +139,8 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .tag { padding: 1px 7px; border-radius: 99px; font-size: 11.5px; background: var(--raised); }
 .tag.move { color: #ffa657; } .tag.copy { color: #79c0ff; } .tag.mut { color: #ff7b72; }
 .events { margin: 6px 0 0; padding: 0; list-style: none; font-size: 12.5px; }
-.events li { display: flex; gap: 10px; padding: 3px 8px; cursor: pointer; border-radius: 4px; }
-.events li.hot, .events li:hover, .tree .hot { background: var(--raised); }
+.events button { display: flex; gap: 10px; width: 100%; padding: 3px 8px; border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.events .hot button, .events button:hover, .tree .hot { background: var(--raised); }
 .events .at { flex: none; width: 5ch; color: var(--muted); text-align: right; font-family: var(--mono); }
 .events .move { color: #ffa657; } .events .borrow_mut { color: #ff7b72; } .events .borrow_shared { color: #79c0ff; }
 

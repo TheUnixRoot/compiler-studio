@@ -14,12 +14,16 @@ const RV32_ONLY = new Set(["T0001", "T0003", "T0005", "T0006"]);
 let examples = [];
 let compiled = null;
 let executed = null;
-/** Distingue la última petición de las que ya no interesan. */
+/** Cambia con el programa y las opciones: distingue las respuestas que ya no interesan. */
 let version = 0;
+/** `compiled` corresponde a lo que hay en el editor. */
+let fresh = false;
+/** `AbortController` de la ejecución en curso. */
+let running = null;
 let timer;
 
 const editor = new Editor({
-  onChange: () => { $("example").value = ""; changed(DELAY); },
+  onChange: () => { nameExample(); changed(DELAY); },
   onHover: hover,
   onPick: (line) => reveal(line),
 });
@@ -29,8 +33,9 @@ const request = () => ({ source: editor.text, target: $("target").value, opt_lev
 /** El programa o las opciones han cambiado: nada de lo mostrado sobre la ejecución sigue valiendo. */
 function changed(delay) {
   version++;
+  fresh = false;
   executed = null;
-  showIdle(run);
+  stop();
   badges();
   save();
   clearTimeout(timer);
@@ -39,42 +44,57 @@ function changed(delay) {
 
 async function compile() {
   clearTimeout(timer);
-  const mine = ++version;
+  const mine = version;
   try {
     const r = await api.compile(request());
-    if (mine === version) show(r);
-    return mine === version ? r : null;
+    if (mine !== version) return null;
+    show(r);
+    return r;
   } catch (e) {
-    if (mine === version) toast(e.message);
+    if (mine === version) fail(e.message);
     return null;
   }
 }
 
+/** Resultado del programa actual, o `null` si no se ha podido compilar. */
+const current = () => (fresh ? compiled : compile());
+
 async function run() {
+  if (running) return;
   const focused = document.activeElement?.getAttribute("role") === "tab";
   select("run");
   if (focused) $("tab-run").focus();
-  busy(true);
+  const mine = new AbortController();
+  running = mine;
+  showExecution();
   try {
-    const r = await compile();
-    if (!r) return;
-    if (!r.ok) return showIdle(null, "El programa no compila: corrige los errores para poder ejecutarlo.");
-    const mine = version;
-    const result = await api.run(request());
-    if (mine !== version) return;
+    const r = await current();
+    if (!r?.ok) return;
+    const result = await api.run(request(), mine.signal);
+    if (running !== mine) return;
     executed = result;
-    showRun(result, (line, col) => editor.goto(line, col));
     badges();
   } catch (e) {
-    toast(e.message);
+    if (running === mine) toast(e.message);
   } finally {
-    busy(false);
+    if (running === mine) stop();
   }
 }
 
-function busy(on) {
-  $("run").disabled = on;
-  $("run").textContent = on ? "Ejecutando…" : "Compilar y Ejecutar";
+/** Abandona la ejecución en curso, si la hay. */
+function stop() {
+  running?.abort();
+  running = null;
+  showExecution();
+}
+
+function showExecution() {
+  $("run").disabled = running != null;
+  $("run").textContent = running ? "Ejecutando…" : "Compilar y Ejecutar";
+  if (running) showIdle("Ejecutando…");
+  else if (executed) showRun(executed, (line, col) => editor.goto(line, col));
+  else if (fresh && !compiled.ok) showIdle("El programa no compila: corrige los errores para poder ejecutarlo.");
+  else showIdle("Ejecuta el programa para ver la consola, los registros y la comparación con el intérprete de referencia.", run);
 }
 
 /** Un color para cada línea del fuente con código, en el orden en que aparecen. */
@@ -85,8 +105,8 @@ function palette(...maps) {
 
 function show(r) {
   compiled = r;
-  executed = null;
-  showIdle(r.ok ? run : null, r.ok ? undefined : "El programa no compila: corrige los errores para poder ejecutarlo.");
+  fresh = true;
+  if (!executed) showExecution();
   const colors = palette(r.line_map, r.ir_before_map, r.ir_after_map);
   const alive = new Set(r.line_map);
   const gone = new Set(r.ok ? [...colors.keys()].filter((l) => !alive.has(l)) : []);
@@ -94,12 +114,31 @@ function show(r) {
   editor.mark(r.diagnostics);
   problems(r);
   if (r.ok) showAsm(r, colors);
-  else $("view-asm").replaceChildren(el("p", { class: "empty" }, "No hay ensamblador: revisa los diagnósticos."));
+  else showEmpty("asm", "No hay ensamblador: revisa los diagnósticos.");
   if (r.ir_before_opt) showIr(r, colors);
-  else $("view-ir").replaceChildren(el("p", { class: "empty" }, "No hay IR: el programa no ha superado el análisis."));
+  else showEmpty("ir", "No hay IR: el programa no ha superado el análisis.");
   showAst(r, (line, col) => editor.goto(line, col));
   $("copy").disabled = !r.ok;
   badges();
+  light();
+}
+
+const showEmpty = (tab, message) => $(`view-${tab}`).replaceChildren(el("p", { class: "empty" }, message));
+
+/** No hay respuesta del compilador: lo que se veía era de otro programa. */
+function fail(message) {
+  compiled = null;
+  fresh = false;
+  executed = null;
+  stop();
+  editor.clear();
+  for (const tab of ["asm", "ir", "ast"]) showEmpty(tab, "No se ha podido compilar.");
+  $("problems").className = "bad";
+  $("problems-title").textContent = `No se ha podido compilar: ${message}`;
+  $("problems-list").replaceChildren();
+  $("copy").disabled = true;
+  badges();
+  toast(message);
 }
 
 function badges() {
@@ -126,7 +165,7 @@ function problems(r) {
   $("problems").className = errors ? "bad" : warnings ? "warn" : "";
   $("problems-title").textContent = title || "✓ Sin errores ni avisos";
   if (errors) $("problems").open = true;
-  const source = editor.text.split("\n");
+  const source = editor.text.replace(/^\ufeff/, "").split("\n");
   const items = list.map((d) => el("button", {
     type: "button",
     class: `problem ${d.severity}`,
@@ -150,11 +189,12 @@ function snippet(d, source) {
   for (const p of parts) {
     const chars = [...(source[p.span.line - 1] ?? "")];
     const from = p.span.col - 1;
-    const lead = chars.slice(0, from).map((c) => (c === "\t" ? c : " ")).join("");
     const bytes = p.span.end - p.span.start;
     let n = 0;
     for (let b = 0; b < bytes && from + n < chars.length; n++) b += new TextEncoder().encode(chars[from + n]).length;
-    out.append(`${String(p.span.line).padStart(pad)} │ ${chars.join("")}\n${" ".repeat(pad)} │ ${lead}`,
+    out.append(`${String(p.span.line).padStart(pad)} │ ${chars.join("")}\n${" ".repeat(pad)} │ `,
+      // El propio texto, oculto, deja el hueco exacto aunque haya caracteres anchos.
+      el("span", { class: "lead" }, chars.slice(0, from).join("")),
       el("span", { class: p.main ? "caret" : "side" }, `${(p.main ? "^" : "-").repeat(Math.max(1, n))} ${p.message}`), "\n");
   }
   return out;
@@ -167,8 +207,12 @@ function hover(line) {
   if (line === hovered) return;
   hovered = line;
   editor.hot(line);
+  light();
+}
+
+function light() {
   for (const n of document.querySelectorAll(".view .hot")) n.classList.remove("hot");
-  if (line) for (const n of document.querySelectorAll(`.view [data-src="${line}"]`)) n.classList.add("hot");
+  if (hovered) for (const n of document.querySelectorAll(`.view [data-src="${hovered}"]`)) n.classList.add("hot");
 }
 
 /** Muestra en los listados visibles la primera línea que corresponde a `line`. */
@@ -187,7 +231,7 @@ for (const id of TABS) {
   view.addEventListener("mouseover", (e) => hover(line(e)));
   view.addEventListener("mouseleave", () => hover(0));
   view.addEventListener("click", (e) => {
-    if (line(e) && e.target.tagName !== "BUTTON") editor.reveal(line(e));
+    if (line(e) && !e.target.closest("button")) editor.reveal(line(e));
   });
 }
 
@@ -213,22 +257,30 @@ TABS.forEach((id, i) => {
 
 $("compile").addEventListener("click", compile);
 $("run").addEventListener("click", run);
-$("copy").addEventListener("click", async () => copyOutput(await compile()));
+$("copy").addEventListener("click", async () => {
+  const r = await current();
+  if (r) copyOutput(r);
+});
 $("target").addEventListener("change", () => changed(0));
 $("opt").addEventListener("change", () => changed(0));
 $("example").addEventListener("change", (e) => {
   const example = examples.find((x) => x.name === e.target.value);
   if (!example) return;
-  editor.text = example.source;
+  editor.replace(example.source);
+  // Es un cambio completo: no hace falta esperar a que se siga escribiendo.
   changed(0);
 });
 addEventListener("keydown", (e) => {
-  if (e.key === "F5" && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); if (!$("run").disabled) run(); }
+  if (e.key === "F5" && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); run(); }
   else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); compile(); }
 });
 
 const divider = $("divider");
-const resize = (percent) => $("split").style.setProperty("--left", `${Math.min(75, Math.max(20, percent))}%`);
+function resize(percent) {
+  const left = Math.min(75, Math.max(20, percent));
+  $("split").style.setProperty("--left", `${left}%`);
+  divider.setAttribute("aria-valuenow", String(Math.round(left)));
+}
 divider.addEventListener("pointerdown", (e) => {
   divider.setPointerCapture(e.pointerId);
   divider.classList.add("drag");
@@ -246,7 +298,7 @@ divider.addEventListener("keydown", (e) => {
 const KEY = "compiler-studio";
 function save() {
   try {
-    sessionStorage.setItem(KEY, JSON.stringify({ ...request(), example: $("example").value }));
+    sessionStorage.setItem(KEY, JSON.stringify(request()));
   } catch { /* Sin almacenamiento, no se conserva. */ }
 }
 function saved() {
@@ -257,10 +309,21 @@ function saved() {
   }
 }
 
+/** Marca el ejemplo que hay en el editor; si se ha modificado, «Código propio». */
+function nameExample() {
+  $("example").value = examples.find((x) => x.source === editor.text)?.name ?? "";
+}
+
 async function start() {
   select("asm");
-  showIdle(run);
+  showExecution();
   const old = saved();
+  if (old) {
+    $("target").value = old.target;
+    $("opt").value = old.opt_level;
+    editor.text = old.source;
+    compile();
+  }
   try {
     examples = await api.examples();
   } catch (e) {
@@ -269,12 +332,11 @@ async function start() {
   $("example").replaceChildren(
     el("option", { value: "", hidden: true }, "Código propio"),
     ...examples.map((e) => el("option", { value: e.name, title: e.description }, `${e.name.slice(0, 2)} · ${e.title}`)));
-  if (old) {
-    $("target").value = old.target;
-    $("opt").value = old.opt_level;
+  // Los ejemplos pueden tardar: lo que ya se haya escrito se queda.
+  if (!old && !editor.text) {
+    editor.text = examples[0]?.source ?? "fn main() -> i32 {\n    0\n}\n";
+    changed(0);
   }
-  $("example").value = old ? old.example : examples[0]?.name ?? "";
-  editor.text = old ? old.source : examples[0]?.source ?? "fn main() -> i32 {\n    0\n}\n";
-  await compile();
+  nameExample();
 }
 start();
