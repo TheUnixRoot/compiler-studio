@@ -19,14 +19,4 @@ impl Span {
             ..self
         }
     }
-
-    /// Posición vacía justo al final del tramo (para «falta un `;` aquí»). Solo es exacta si el
-    /// tramo cabe en una línea y es ASCII, que es el caso de todos los tokens que la usan.
-    pub fn after(self) -> Span {
-        Span {
-            col: self.col + (self.end - self.start),
-            start: self.end,
-            ..self
-        }
-    }
 }

@@ -45,6 +45,8 @@ impl Tok {
 pub struct Token {
     pub tok: Tok,
     pub span: Span,
+    /// Posición vacía justo detrás del token, para «falta un `;` aquí».
+    pub end: Span,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -95,11 +97,23 @@ const PUNCT: &[&str] = &[
     "!", "=", "<", ">", "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "#", "?", "@",
 ];
 
+/// Caracteres que entre comillas simples hay que escribir con una secuencia de escape. Un fin de
+/// línea de Windows cuenta como uno solo.
+const MUST_ESCAPE: &[(&str, &str)] = &[
+    ("''", r"\'"),
+    ("\n'", r"\n"),
+    ("\r\n'", r"\n"),
+    ("\r'", r"\r"),
+    ("\t'", r"\t"),
+];
+
 struct Lexer<'a> {
     src: &'a str,
     pos: usize,
     line: u32,
     col: u32,
+    /// Etiquetas de bucle ya rechazadas: sus usos no dan otro error.
+    labels: Vec<String>,
     diags: &'a mut Diagnostics,
 }
 
@@ -110,6 +124,7 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
         pos: 0,
         line: 1,
         col: 1,
+        labels: Vec::new(),
         diags,
     };
     if src.starts_with('\u{feff}') {
@@ -126,6 +141,7 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
             out.push(Token {
                 tok,
                 span: lx.since(start),
+                end: lx.mark(),
             });
         }
     }
@@ -133,6 +149,7 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
     out.push(Token {
         tok: Tok::Eof,
         span: at,
+        end: at,
     });
     out
 }
@@ -353,6 +370,7 @@ impl Lexer<'_> {
             let span = lx.since(start);
             lx.diags.push(
                 Diagnostic::error("L0007", span, msg)
+                    .label("no es una secuencia de escape válida")
                     .hint(r#"se admiten \n \r \t \\ \' \" \0 \x41 y \u{1F980}"#),
             );
             None
@@ -446,33 +464,107 @@ impl Lexer<'_> {
 
     fn char_or_lifetime(&mut self, start: Span) -> Option<Tok> {
         self.bump();
+        let word = |c: &char| c.is_alphanumeric() || *c == '_';
+        let len = self.rest().chars().take_while(word).count();
         let first = self.peek();
         let is_name = first.is_some_and(|c| c.is_alphabetic() || c == '_');
-        if is_name && self.peek_at(1) != Some('\'') {
-            self.take_while(|c| c.is_alphanumeric() || c == '_');
-            self.diags.push(
-                Diagnostic::error("L0009", self.since(start), "no hay lifetimes explícitos")
-                    .label("quita esta anotación")
-                    .hint("en Mini-Rust las referencias solo viven dentro de su ámbito léxico"),
-            );
+        if is_name && self.peek_at(len) != Some('\'') {
+            let name = self.take_while(|c| word(&c));
+            self.lifetime(start, name);
             return None;
         }
-        let c = match self.bump() {
-            Some('\\') => self.escape(start),
-            Some(c) if c != '\'' && c != '\n' => Some(c),
-            _ => None,
-        };
-        if self.peek() == Some('\'') {
-            self.bump();
-            if let Some(c) = c {
-                return Some(Tok::Char(c));
+        let found = MUST_ESCAPE.iter().find(|(r, _)| self.rest().starts_with(r));
+        if let Some((raw, escaped)) = found {
+            for _ in raw.chars() {
+                self.bump();
             }
+            self.diags.push(
+                Diagnostic::error(
+                    "L0011",
+                    self.since(start),
+                    "este carácter no se puede escribir tal cual entre comillas",
+                )
+                .label("necesita una secuencia de escape")
+                .hint(format!("escribe `'{escaped}'`")),
+            );
             return Some(Tok::Char(' '));
         }
+        let c = match first {
+            None | Some('\n' | '\r') => return Some(self.unclosed_char(start)),
+            Some('\'') => {
+                self.bump();
+                self.diags.push(
+                    Diagnostic::error("E0762", self.since(start), "literal de carácter vacío")
+                        .label("falta el carácter entre las comillas"),
+                );
+                return Some(Tok::Char(' '));
+            }
+            Some('\\') => {
+                self.bump();
+                self.escape(start)
+            }
+            _ => self.bump(),
+        };
+        // Lo que sobra hasta la comilla de cierre, si la hay en esta línea.
+        let line = self.rest().lines().next().unwrap_or("");
+        let extra = line.split_once('\'').map(|(e, _)| e.chars().count());
+        for _ in 0..extra.map_or(0, |n| n + 1) {
+            self.bump();
+        }
+        match (c, extra) {
+            // Una secuencia de escape incorrecta ya ha dado su error.
+            (None, _) => Some(Tok::Char(' ')),
+            (Some(_), None) => Some(self.unclosed_char(start)),
+            (Some(c), Some(0)) => Some(Tok::Char(c)),
+            (Some(c), Some(_)) => {
+                self.diags.push(
+                    Diagnostic::error(
+                        "L0011",
+                        self.since(start),
+                        "un literal de carácter lleva un solo carácter",
+                    )
+                    .label("aquí hay más de uno")
+                    .hint("para texto usa comillas dobles: `\"hola\"`"),
+                );
+                Some(Tok::Char(c))
+            }
+        }
+    }
+
+    fn unclosed_char(&mut self, start: Span) -> Tok {
         self.diags.push(
             Diagnostic::error("E0762", self.since(start), "literal de carácter sin cerrar")
                 .label("falta la comilla `'` de cierre"),
         );
-        Some(Tok::Char(' '))
+        Tok::Char(' ')
+    }
+
+    /// Informa de `'nombre`: una etiqueta de bucle si le sigue `: loop` o similar, o un lifetime.
+    fn lifetime(&mut self, start: Span, name: String) {
+        if self.labels.contains(&name) {
+            return;
+        }
+        let span = self.since(start);
+        let body = self.rest().trim_start().strip_prefix(':');
+        let is_label = body.map(str::trim_start).is_some_and(|b| {
+            let opens = |k: &&str| b.starts_with(*k);
+            ["loop", "while", "for", "{"].iter().any(opens)
+        });
+        if !is_label {
+            self.diags.push(
+                Diagnostic::error("L0009", span, "no hay lifetimes explícitos")
+                    .label("quita esta anotación")
+                    .hint("en Mini-Rust las referencias solo viven dentro de su ámbito léxico"),
+            );
+            return;
+        }
+        self.take_while(|c| c != ':');
+        self.bump();
+        self.labels.push(name);
+        self.diags.push(
+            Diagnostic::error("L0012", span, "no hay etiquetas de bucle")
+                .label("quita esta etiqueta")
+                .hint("`break` y `continue` actúan sobre el bucle más interno: para salir de varios usa una variable `bool` o `return`"),
+        );
     }
 }

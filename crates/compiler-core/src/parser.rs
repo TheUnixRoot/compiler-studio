@@ -18,6 +18,8 @@ struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
     depth: u32,
+    /// Llaves abiertas hasta aquí, para saber al recuperarse cuántas quedan por cerrar.
+    braces: u32,
     /// Dentro de la condición de `if`/`while`/`match`, `Nombre {` abre el cuerpo y no un literal.
     no_struct: bool,
     diags: &'a mut Diagnostics,
@@ -28,18 +30,32 @@ pub fn parse(toks: &[Token], diags: &mut Diagnostics) -> Program {
         toks,
         pos: 0,
         depth: 0,
+        braces: 0,
         no_struct: false,
         diags,
     };
     let mut items = Vec::new();
+    let mut broken = false;
     while !p.at_end() && !p.diags.full() {
+        // Tras un elemento con errores, lo que quede suelto suele ser su resto.
+        if broken && !p.at_item() {
+            p.skip_to_item();
+            continue;
+        }
         let before = p.pos;
         p.depth = 0;
+        p.braces = 0;
         p.no_struct = false;
         match p.item() {
             Ok(Some(i)) => items.push(i),
             Ok(None) => {}
-            Err(Failed) => p.recover_item(before),
+            Err(Failed) => {
+                broken = true;
+                if p.pos == before {
+                    p.pos += 1;
+                }
+                p.skip_to_item();
+            }
         }
     }
     Program { items }
@@ -115,6 +131,10 @@ impl Parser<'_> {
         let i = self.pos.saturating_sub(1);
         self.toks.get(i).map_or(Span::default(), |t| t.span)
     }
+    fn prev_end(&self) -> Span {
+        let i = self.pos.saturating_sub(1);
+        self.toks.get(i).map_or(Span::default(), |t| t.end)
+    }
     fn at_end(&self) -> bool {
         *self.tok() == Tok::Eof
     }
@@ -126,8 +146,18 @@ impl Parser<'_> {
     }
     fn eat(&mut self, p: &str) -> bool {
         let hit = self.is(p);
+        if hit {
+            self.count_brace();
+        }
         self.pos += hit as usize;
         hit
+    }
+    fn count_brace(&mut self) {
+        if self.is("{") {
+            self.braces += 1;
+        } else if self.is("}") {
+            self.braces = self.braces.saturating_sub(1);
+        }
     }
     fn eat_kw(&mut self, k: &str) -> bool {
         let hit = self.is_kw(k);
@@ -158,7 +188,7 @@ impl Parser<'_> {
             let next = self.span();
             let d = Diagnostic::error(
                 "P0001",
-                self.prev_span().after(),
+                self.prev_end(),
                 format!("se esperaba `{p}` y se encontró {found}"),
             )
             .label(format!("falta `{p}` aquí"))
@@ -166,6 +196,13 @@ impl Parser<'_> {
             return self.fail(d);
         }
         self.unexpected(&format!("`{p}`"))
+    }
+    /// Coma entre campos o variantes. Si lo que hay es otro nombre, lo que falta es la coma.
+    fn comma(&mut self) -> R<bool> {
+        if matches!(self.tok(), Tok::Ident(_) | Tok::Kw("pub")) {
+            self.expect(",")?;
+        }
+        Ok(self.eat(","))
     }
     /// Abre un nivel de anidamiento; hay que cerrarlo con `self.depth -= 1`.
     fn enter(&mut self) -> R<()> {
@@ -206,11 +243,16 @@ impl Parser<'_> {
         self.unexpected(what)
     }
 
+    fn at_item(&self) -> bool {
+        self.is("#")
+            || matches!(
+                self.tok(),
+                Tok::Kw("pub" | "fn" | "struct" | "enum" | "const")
+            )
+    }
+
     /// Salta hasta el siguiente elemento de nivel superior.
-    fn recover_item(&mut self, before: usize) {
-        if self.pos == before {
-            self.pos += 1;
-        }
+    fn skip_to_item(&mut self) {
         while !self.at_end() {
             if let Tok::Kw("fn" | "struct" | "enum" | "const") = self.tok() {
                 return;
@@ -219,28 +261,33 @@ impl Parser<'_> {
         }
     }
 
-    /// Salta hasta después del próximo `;` o hasta la `}` que cierra el bloque actual.
-    fn recover_stmt(&mut self) {
-        let mut depth = 0u32;
+    /// Salta hasta después de la sentencia con errores: hasta su `;` o hasta cerrar la última de
+    /// sus llaves. `open` son las llaves que había abiertas al empezarla.
+    fn recover_stmt(&mut self, open: u32) {
         while !self.at_end() {
+            let inside = self.braces > open;
             match self.tok() {
-                Tok::P(";") if depth == 0 => {
+                Tok::P(";") if !inside => {
                     self.pos += 1;
                     return;
                 }
-                Tok::P("{") => depth += 1,
-                Tok::P("}") if depth == 0 => return,
-                Tok::P("}") => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.pos += 1;
-                        return;
-                    }
-                }
+                Tok::P("}") if !inside => return,
                 Tok::Kw("fn" | "struct" | "enum") => return,
                 _ => {}
             }
+            self.count_brace();
             self.pos += 1;
+            if inside && self.braces == open && !self.continues() {
+                return;
+            }
+        }
+    }
+
+    /// El token no puede empezar una sentencia: continúa la anterior.
+    fn continues(&self) -> bool {
+        match self.tok() {
+            Tok::P(p) => !matches!(*p, "{" | "}" | "(" | "[" | "-" | "!" | "*" | "&"),
+            t => matches!(t, Tok::Kw("else" | "as")),
         }
     }
 
@@ -385,7 +432,7 @@ impl Parser<'_> {
             let f = self.ident("el nombre de un campo")?;
             self.expect(":")?;
             fields.push((f, self.ty()?));
-            if !self.eat(",") {
+            if !self.comma()? {
                 break;
             }
         }
@@ -426,7 +473,7 @@ impl Parser<'_> {
                 return self.fail(d);
             }
             variants.push(Variant { name: v, payload });
-            if !self.eat(",") {
+            if !self.comma()? {
                 break;
             }
         }
@@ -529,6 +576,7 @@ impl Parser<'_> {
 
     fn block_inner(&mut self) -> R<Block> {
         let start = self.expect("{")?;
+        let open = self.braces;
         let mut stmts = Vec::new();
         let mut tail = None;
         while !self.is("}") {
@@ -538,15 +586,9 @@ impl Parser<'_> {
                     .also(self.span(), "el fichero termina aquí");
                 return self.fail(d);
             }
-            if let Tok::Kw(k @ ("fn" | "struct" | "enum" | "const")) = self.tok() {
-                let d = Diagnostic::error(
-                    "P0007",
-                    self.span(),
-                    format!("`{k}` solo puede aparecer en el nivel superior del fichero"),
-                )
-                .label("dentro de una función no se admite")
-                .hint("sácalo fuera; si no era tu intención, falta una `}` antes");
-                return self.fail(d);
+            if let Tok::Kw(k @ ("fn" | "struct" | "enum")) = *self.tok() {
+                self.only_top_level(k);
+                return Err(Failed);
             }
             let depth = self.depth;
             match self.statement() {
@@ -562,7 +604,7 @@ impl Parser<'_> {
                     }
                     self.depth = depth;
                     self.no_struct = false;
-                    self.recover_stmt();
+                    self.recover_stmt(open);
                     if let Tok::Kw("fn" | "struct" | "enum") = self.tok() {
                         return Err(Failed);
                     }
@@ -573,30 +615,31 @@ impl Parser<'_> {
         Ok(Block::new(stmts, tail, start.to(end)))
     }
 
+    fn only_top_level(&mut self, k: &str) {
+        self.diags.push(
+            Diagnostic::error(
+                "P0007",
+                self.span(),
+                format!("`{k}` solo puede aparecer en el nivel superior del fichero"),
+            )
+            .label("dentro de una función no se admite")
+            .hint("sácalo fuera; si no era tu intención, falta una `}` antes"),
+        );
+    }
+
     fn statement(&mut self) -> R<Option<StmtOrTail>> {
         if self.eat(";") {
             return Ok(None);
         }
+        if self.is_kw("const") {
+            self.only_top_level("const");
+            self.pos += 1;
+            return self.constant().map(|_| None);
+        }
         if self.eat_kw("let") {
             return self.let_stmt().map(|s| Some(StmtOrTail::Stmt(s)));
         }
-        let block_like = matches!(
-            self.tok(),
-            Tok::Kw("if" | "while" | "loop" | "for" | "match") | Tok::P("{")
-        );
-        let e = if block_like {
-            // Como en Rust, `if … {}` al empezar una sentencia no continúa con un operador,
-            // salvo que lo que siga sea una llamada de método o `?`.
-            let e = self.primary()?;
-            if self.is(".") {
-                let e = self.postfix(e)?;
-                self.binary_from(e, 0)?
-            } else {
-                e
-            }
-        } else {
-            self.expr()?
-        };
+        let e = self.stmt_expr()?;
         if self.eat(";") {
             return Ok(Some(StmtOrTail::Stmt(Stmt::Expr(e, true))));
         }
@@ -607,6 +650,24 @@ impl Parser<'_> {
             return Ok(Some(StmtOrTail::Stmt(Stmt::Expr(e, false))));
         }
         self.expect(";").map(|_| None)
+    }
+
+    /// Expresión al empezar una sentencia o tras el `=>` de un brazo. Como en Rust, si es un bloque
+    /// o un `if … {}` no continúa con un operador, salvo que lo que siga sea un `.`.
+    fn stmt_expr(&mut self) -> R<Expr> {
+        let block_like = matches!(
+            self.tok(),
+            Tok::Kw("if" | "while" | "loop" | "for" | "match") | Tok::P("{")
+        );
+        if !block_like {
+            return self.expr();
+        }
+        let e = self.primary()?;
+        if !self.is(".") {
+            return Ok(e);
+        }
+        let e = self.postfix(e)?;
+        self.binary_from(e, 0)
     }
 
     fn let_stmt(&mut self) -> R<Stmt> {
@@ -882,6 +943,12 @@ impl Parser<'_> {
         let e = self.expr();
         self.no_struct = saved;
         let mut e = e?;
+        if self.is("..") || self.is("..=") {
+            let d = Diagnostic::error("P0010", self.span(), "un rango no va entre paréntesis")
+                .label("los rangos solo existen en la cabecera de un `for`")
+                .hint("escribe el rango sin paréntesis: `for i in 0..8`");
+            return self.fail(d);
+        }
         if self.is(",") {
             let d = Diagnostic::error("P0004", self.span(), "Mini-Rust no tiene tuplas")
                 .label("sobra esta coma")
@@ -975,7 +1042,7 @@ impl Parser<'_> {
                 self.mk(ExprKind::Path(f.name.clone()), f.span)?
             };
             fields.push((f, value));
-            if !self.eat(",") {
+            if !self.comma()? {
                 break;
             }
         }
@@ -987,7 +1054,6 @@ impl Parser<'_> {
         if self.is_kw("let") {
             let d = Diagnostic::error("P0004", self.span(), format!("no existe `{kw} let`"))
                 .label("no admitido en Mini-Rust")
-                .hint("si necesitas más datos, guárdalos en un `struct` junto al enum")
                 .hint("usa `match` con un brazo `_`");
             return self.fail(d);
         }
@@ -1045,17 +1111,13 @@ impl Parser<'_> {
     }
 
     fn range(&mut self) -> R<(Expr, Expr, bool)> {
-        let parens = self.is("(");
         let lo = self.expr()?;
         let inclusive = self.eat("..=");
         if !inclusive && !self.eat("..") {
             let span = lo.span;
-            let mut d = Diagnostic::error("P0010", span, "un `for` recorre un rango `inicio..fin`")
+            let d = Diagnostic::error("P0010", span, "un `for` recorre un rango `inicio..fin`")
                 .label("esto no es un rango")
                 .hint("recorre los índices: `for i in 0..8 { … a[i] … }`");
-            if parens {
-                d = d.hint("escribe el rango sin paréntesis: `for i in 0..8`");
-            }
             return self.fail(d);
         }
         Ok((lo, self.expr()?, inclusive))
@@ -1087,7 +1149,7 @@ impl Parser<'_> {
                 None
             };
             self.expect("=>")?;
-            let body = self.expr()?;
+            let body = self.nested(|p| p.stmt_expr())?;
             let ends_in_block = matches!(body.kind, ExprKind::Block(_)) || body.is_block_like();
             arms.push(Arm { pats, guard, body });
             if !self.eat(",") && !self.is("}") && !ends_in_block {

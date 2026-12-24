@@ -692,9 +692,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
             ExprKind::Break(v) => self.break_expr(span, v.as_deref()),
             ExprKind::Continue => {
-                if !self.inside_loop(span, "continue") {
-                    return error(span);
-                }
+                self.inside_loop(span, "continue");
                 mk(TExprKind::Continue, Ty::Never)
             }
             ExprKind::Return(v) => {
@@ -703,7 +701,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         Diagnostic::error("E0572", span, "`return` fuera de una función")
                             .label("una constante no tiene de dónde volver"),
                     );
-                    return error(span);
+                    return mk(TExprKind::Return(None), Ty::Never);
                 }
                 let ret = self.ret.clone();
                 let v = match v {
@@ -720,10 +718,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
     }
 
-    /// ¿Hay un bucle del que salir con `break` o `continue`?
-    fn inside_loop(&mut self, span: Span, kw: &str) -> bool {
+    /// Exige que haya un bucle del que salir con `break` o `continue`.
+    fn inside_loop(&mut self, span: Span, kw: &str) {
         let d = match self.loops.last() {
-            Some(l) if !l.condition => return true,
+            Some(l) if !l.condition => return,
             // Rust lo prohíbe: no se vería a qué bucle se refiere.
             Some(_) => Diagnostic::error(
                 "E0590",
@@ -736,23 +734,20 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 .label("no hay ningún bucle que lo contenga"),
         };
         self.s.diags.push(d);
-        false
     }
 
     fn break_expr(&mut self, span: Span, v: Option<&Expr>) -> TExpr {
-        if !self.inside_loop(span, "break") {
-            return error(span);
-        }
-        let Some(l) = self.loops.last_mut() else {
-            return error(span);
-        };
-        let first = !std::mem::replace(&mut l.has_break, true);
-        let declared = l.result.clone();
         let mk = |v| TExpr {
             kind: TExprKind::Break(v),
             ty: Ty::Never,
             span,
         };
+        self.inside_loop(span, "break");
+        let Some(l) = self.loops.last_mut().filter(|l| !l.condition) else {
+            return mk(None);
+        };
+        let first = !std::mem::replace(&mut l.has_break, true);
+        let declared = l.result.clone();
         let Some(want) = declared else {
             if let Some(v) = v {
                 self.s.diags.push(
@@ -1334,17 +1329,18 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let mut ok = true;
         for e in items {
             let v = match &want {
-                Some(w) if *w != Ty::Never => self.check(e, w, "un elemento del array"),
-                _ => {
+                Some(w) => self.check(e, w, "un elemento del array"),
+                None => {
                     let v = self.expr(e, None);
-                    want = Some(v.ty.clone());
+                    // Un `return` o un `break` no dice de qué tipo son los demás.
+                    want = (self.shallow(&v.ty) != Ty::Never).then(|| v.ty.clone());
                     v
                 }
             };
             ok &= self.shallow(&v.ty) != Ty::Error;
             out.push(v);
         }
-        let elem = want.unwrap_or(Ty::Error);
+        let elem = want.unwrap_or(Ty::Never);
         let elem_ty = self.shallow(&elem);
         let n = out.len() as u32;
         let ty = if elem_ty == Ty::Never {
@@ -1708,7 +1704,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let b = self.expr(hi, Some(&a.ty.clone()));
         let b = self.scalar(b);
         let (x, y) = (self.shallow(&a.ty), self.shallow(&b.ty));
-        let mut ty = if x == Ty::Never { y.clone() } else { x.clone() };
+        let mut ty = x.clone();
         for (t, e) in [(&x, lo), (&y, hi)] {
             if !t.is_int() && !matches!(t, Ty::Error | Ty::Never) {
                 let shown = self.show(t);
@@ -1719,9 +1715,11 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 ty = Ty::Error;
             }
         }
-        if ty != Ty::Error && self.join(&x, &y).is_none() {
-            self.mismatch(b.span, &x, &y, "el rango del `for`");
-            ty = Ty::Error;
+        if ty != Ty::Error {
+            ty = self.join(&x, &y).unwrap_or_else(|| {
+                self.mismatch(b.span, &x, &y, "el rango del `for`");
+                Ty::Error
+            });
         }
         let (id, block) = self.scoped(|cx| {
             let id = cx.declare(var, ty, false);
