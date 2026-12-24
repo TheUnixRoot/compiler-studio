@@ -4,7 +4,7 @@ use crate::report::{CompileReport, Limits, RunReport, MAX_CYCLES, MAX_TIME};
 use crate::texts::io_cause;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use compiler_core::backend::TargetArch;
-use compiler_core::devices::Verdict;
+use compiler_core::devices::{Verdict, CONSOLE_LIMIT};
 use compiler_core::examples::{self, EXAMPLES};
 use compiler_core::{compile, MAX_SOURCE};
 use std::io::{Read, Write};
@@ -269,6 +269,13 @@ fn summary(r: &RunReport, out: &mut dyn Write) -> std::io::Result<()> {
         writeln!(out)?;
     }
     writeln!(out, "── {} -O{}", r.target.name(), r.opt_level)?;
+    if r.console_truncated {
+        let kib = CONSOLE_LIMIT / 1024;
+        writeln!(
+            out,
+            "   salida recortada: solo se muestran los primeros {kib} KiB"
+        )?;
+    }
     match (&r.trap, r.return_value) {
         (Some(t), _) => {
             let line = t.line.map(|l| format!(" (línea {l})")).unwrap_or_default();
