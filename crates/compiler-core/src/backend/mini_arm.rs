@@ -1,6 +1,6 @@
 //! Mini-ARM32: `ADD SUB AND ORR MOV CMP LDR STR B BEQ BNE`, con inmediatos de 0 a 255.
 
-use super::constants::{plan, Step};
+use super::constants::Step;
 use super::ins;
 use super::soft::{block_label, Code, Fix, Homes};
 use crate::devices::{PrintKind, TrapKind, SOFT_OUTPUT};
@@ -153,7 +153,7 @@ impl Emit<'_> {
     }
 
     fn li(&mut self, d: u8, v: u32) {
-        for step in plan(v, false) {
+        for step in self.c.plans.plan(v, false) {
             match step {
                 Step::Set(k) if k < 0 => self.add_imm(d, RZ, k),
                 Step::Set(k) => self.dp(MOV, d, 0, Op2::Imm(k as u8)),

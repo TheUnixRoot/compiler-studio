@@ -242,7 +242,7 @@ fn splice(f: &mut Func, block: BlockId, i: usize, callee: Func) {
 }
 
 /// Duración de una función.
-fn duration(f: &Func) -> u32 {
+fn duration(f: &Func) -> u64 {
     let calls = f.insts().filter_map(|i| match i.inst {
         Inst::Call { at, .. } => Some(at),
         _ => None,
@@ -254,8 +254,8 @@ fn duration(f: &Func) -> u32 {
 }
 
 /// Hace sitio en `f`, detrás del instante `at`, para una llamada que dura `time`.
-fn delay(f: &mut Func, at: u32, time: u32) {
-    let shift = |t: &mut u32| *t += if *t > at { time } else { 0 };
+fn delay(f: &mut Func, at: u64, time: u64) {
+    let shift = |t: &mut u64| *t += if *t > at { time } else { 0 };
     for s in &mut f.slots {
         shift(&mut s.life.0);
         shift(&mut s.life.1);

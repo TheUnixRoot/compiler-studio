@@ -1,6 +1,6 @@
 //! Mini-MIPS32: `ADD SUB AND OR SLT ADDI LW SW BEQ J`, sin retardos ni pila.
 
-use super::constants::{plan, Step};
+use super::constants::Step;
 use super::ins;
 use super::soft::{block_label, Code, Fix, Homes};
 use crate::devices::{PrintKind, TrapKind, SOFT_OUTPUT};
@@ -98,7 +98,7 @@ impl Emit<'_> {
     }
 
     fn li(&mut self, d: u8, v: u32) {
-        for step in plan(v, true) {
+        for step in self.c.plans.plan(v, true) {
             match step {
                 Step::Set(k) => self.addi(d, 0, k),
                 Step::Add(k) => self.addi(d, d, k),

@@ -1,5 +1,6 @@
 //! Parte común de Mini-MIPS32 y Mini-ARM32: comprobaciones, asignación y ensamblado.
 
+use super::constants::Plans;
 use super::legalize::{hoist_constants, legalize, no_strings, Dmem};
 use super::{mini_arm, mini_mips, Asm, CodeStats, CompiledOutput, TargetArch};
 use super::{IMEM_SMALL, IMEM_WORDS};
@@ -33,6 +34,7 @@ pub(super) struct Code {
     pub line: u32,
     /// Registros físicos mencionados.
     pub used: u64,
+    pub plans: Plans,
 }
 
 impl Code {

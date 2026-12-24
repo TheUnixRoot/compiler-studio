@@ -216,7 +216,7 @@ pub enum Inst {
         f: usize,
         args: Vec<Operand>,
         /// Instante en el que ocurre; ver `Slot::life`.
-        at: u32,
+        at: u64,
     },
     Print {
         kind: PrintKind,
@@ -433,7 +433,7 @@ pub struct Slot {
     pub words: u32,
     /// Instantes en los que empieza y acaba su ámbito, contados según el orden del fuente. Dos
     /// variables cuyos ámbitos no se solapan pueden ocupar el mismo sitio.
-    pub life: (u32, u32),
+    pub life: (u64, u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -536,13 +536,13 @@ impl Module {
 // --- Reparto de memoria --------------------------------------------------------
 
 /// Vive durante todo el programa.
-pub const FOREVER: (u32, u32) = (0, u32::MAX);
+pub const FOREVER: (u64, u64) = (0, u64::MAX);
 
 #[derive(Clone)]
 struct Placed {
     at: u32,
     words: u32,
-    life: (u32, u32),
+    life: (u64, u64),
 }
 
 /// Memoria repartida entre variables, por orden de dirección. Las que nunca coinciden comparten sitio.
@@ -551,7 +551,7 @@ pub struct Layout(Vec<Placed>);
 
 impl Layout {
     /// Primera dirección de `space` con `words` palabras libres durante `life`.
-    pub fn place(&mut self, words: u32, life: (u32, u32), space: Range<u32>) -> Option<u32> {
+    pub fn place(&mut self, words: u32, life: (u64, u64), space: Range<u32>) -> Option<u32> {
         let mut at = space.start;
         for p in &self.0 {
             if p.at >= at.saturating_add(words) {

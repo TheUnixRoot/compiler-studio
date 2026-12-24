@@ -4,7 +4,7 @@
 //! `<` en MIPS). Multiplicar, dividir, desplazar o comparar sin signo se convierte en bucles o
 //! secuencias cortas. Cada variable en memoria recibe una dirección fija de `dmem`.
 
-use super::constants::{plan, Step};
+use super::constants::{small, Plans, Step};
 use crate::devices::{check_address, Platform, TrapKind, SOFT_IO};
 use crate::diag::Diagnostic;
 use crate::ir::*;
@@ -32,7 +32,7 @@ const DMEM_WORDS: u32 = 256;
 
 impl Dmem {
     /// Dirección en bytes de `words` palabras seguidas durante `life`.
-    pub fn alloc(&mut self, words: u32, life: (u32, u32)) -> Option<u32> {
+    pub fn alloc(&mut self, words: u32, life: (u64, u64)) -> Option<u32> {
         let mut place = |space| self.0.place(words, life, space);
         let at = place(0..IO_FIRST).or_else(|| place(IO_END..DMEM_WORDS))?;
         Some(4 * at)
@@ -891,14 +891,9 @@ fn encodable(v: u32, how: Use, mips: bool) -> bool {
             Use::AddSub if mips => (-32767..=32767).contains(&s),
             Use::AddSub => (-255..=255).contains(&s),
             Use::Logic => !mips && v <= 255,
-            Use::Move => cost(v, mips) == 1,
+            Use::Move => small(v, mips),
             Use::Register => false,
         }
-}
-
-/// Instrucciones para construir `v` sin bucles.
-pub(super) fn cost(v: u32, mips: bool) -> usize {
-    plan(v, mips).len()
 }
 
 /// Visita los inmediatos de una instrucción con su contexto.
@@ -944,7 +939,7 @@ pub fn hoist_constants(f: &mut Func, mips: bool, level: u8) {
     }
     let chosen = uses
         .into_iter()
-        .filter(|(v, (n, in_loop))| cost(*v, mips) > 1 || level > 0 && (*n > 1 || *in_loop));
+        .filter(|(v, (n, in_loop))| !small(*v, mips) || level > 0 && (*n > 1 || *in_loop));
     let regs: Vec<(u32, Reg)> = chosen.map(|(v, _)| (v, f.new_reg())).collect();
     if regs.is_empty() {
         return;
@@ -967,8 +962,9 @@ pub fn hoist_constants(f: &mut Func, mips: bool, level: u8) {
     // Un bloque nuevo delante de la entrada, que podría ser la cabecera de un bucle.
     let line = f.line;
     let mut insts = Vec::new();
+    let mut plans = Plans::default();
     for (v, r) in regs {
-        for step in plan(v, mips) {
+        for step in plans.plan(v, mips) {
             let twice = Operand::Reg(r);
             let inst = match step {
                 Step::Set(k) => Inst::Copy {

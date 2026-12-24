@@ -138,7 +138,7 @@ struct FnCx<'a, 'p> {
     sret: Option<Reg>,
     line: u32,
     /// Instante actual y variables en memoria cuyo ámbito sigue abierto.
-    clock: u32,
+    clock: u64,
     open: Vec<SlotId>,
 }
 
@@ -362,7 +362,7 @@ impl<'a, 'p> FnCx<'a, 'p> {
         self.cx.p.types.words(t)
     }
 
-    fn tick(&mut self) -> u32 {
+    fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
     }
@@ -391,16 +391,6 @@ impl<'a, 'p> FnCx<'a, 'p> {
 
     fn home(&mut self, l: LocalId) -> Home {
         if let Some(h) = self.homes[l] {
-            // El cuerpo de un brazo de `match` puede generarse varias veces.
-            if let Home::Mem(Addr {
-                base: Base::Slot(s),
-                ..
-            }) = h
-            {
-                if std::mem::take(&mut self.f.slots[s].life.1) != 0 {
-                    self.open.push(s);
-                }
-            }
             return h;
         }
         let info = &self.src.locals[l];
@@ -1194,29 +1184,23 @@ impl<'a, 'p> FnCx<'a, 'p> {
             let last = n + 1 == arms.len();
             let next = self.block();
             let count = arm.pats.len();
-            // Con captura distinta en cada alternativa, el cuerpo se repite.
-            let binds = arm.pats.iter().any(TPat::has_bindings);
-            let shared = if binds { None } else { Some(self.block()) };
+            let hit = self.block();
             for (k, pat) in arm.pats.iter().enumerate() {
                 let miss = if k + 1 == count { next } else { self.block() };
-                let hit = shared.unwrap_or_else(|| self.block());
                 self.line = arm.body.span.line;
                 if last && k + 1 == count {
                     self.jump(hit);
                 } else {
                     self.test(pat, &subject, hit, miss);
                 }
-                if shared.is_none() {
-                    self.start(hit);
-                    self.bind(pat, &subject);
-                    self.arm(arm, miss, end, dest);
-                }
                 self.start(miss);
             }
-            if let Some(hit) = shared {
-                self.start(hit);
-                self.arm(arm, next, end, dest);
+            self.start(hit);
+            // `sema` no admite variables cuando hay varias alternativas.
+            if let [pat] = &arm.pats[..] {
+                self.bind(pat, &subject);
             }
+            self.arm(arm, next, end, dest);
             self.start(next);
         }
         self.end(Term::Trap(TrapKind::MemoryFault));
@@ -1266,7 +1250,7 @@ impl<'a, 'p> FnCx<'a, 'p> {
                     self.start(ok);
                 }
                 if hi < max {
-                    self.branch(lt, s.value, Operand::Imm(hi as u32 + 1), hit, miss);
+                    self.branch(lt, s.value, Operand::Imm((hi + 1) as u32), hit, miss);
                 } else {
                     self.jump(hit);
                 }
