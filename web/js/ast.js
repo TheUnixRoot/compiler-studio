@@ -53,22 +53,31 @@ export function showAst(r, onPick) {
   const a = r.ast_summary;
   const b = r.borrow_report;
   const own = ownership(b, onPick);
-  if (!a.nodes.length && !own.length) {
+  const typed = a.nodes.length > 0;
+  // La propiedad se comprueba al final y solo si no hay otros errores: si llegó a empezar sin
+  // que haya árbol, los errores son suyos.
+  const checked = typed || b.checks > 0 || b.functions.some((f) => f.events.length);
+  if (!checked && !own.length) {
     $("view-ast").replaceChildren(el("p", { class: "empty" }, "No hay árbol tipado: el programa tiene errores de sintaxis o de tipos."));
     return;
   }
-  const errors = r.diagnostics.filter((d) => /^E0(38|49|50|59|71)/.test(d.code) && d.severity === "error").length;
+  const errors = typed ? 0 : r.diagnostics.filter((d) => d.severity === "error").length;
+  const badge = !checked
+    ? ["", "Propiedad sin comprobar: antes hay que corregir los errores"]
+    : errors
+      ? ["bad", plural(errors, "error de propiedad", "errores de propiedad")]
+      : ["good", `✓ ${plural(b.checks, "comprobación", "comprobaciones")} de propiedad`];
   $("view-ast").replaceChildren(
     el("div", { class: "stats" },
-      el("span", {}, plural(a.functions, "función", "funciones")),
-      el("span", {}, plural(a.structs, "struct", "structs")),
-      el("span", {}, plural(a.enums, "enum", "enums")),
+      typed && [
+        el("span", {}, plural(a.functions, "función", "funciones")),
+        el("span", {}, plural(a.structs, "struct", "structs")),
+        el("span", {}, plural(a.enums, "enum", "enums")),
+      ],
       el("span", { class: "spacer" }),
-      errors
-        ? el("span", { class: "badge bad" }, plural(errors, "error de propiedad", "errores de propiedad"))
-        : el("span", { class: "badge good" }, `✓ ${plural(b.checks, "comprobación", "comprobaciones")} de propiedad`),
-      el("span", {}, `${plural(b.moves, "movimiento", "movimientos")}, ${plural(b.borrows, "préstamo", "préstamos")}`)),
+      el("span", { class: `badge ${badge[0]}` }, badge[1]),
+      checked && el("span", {}, `${plural(b.moves, "movimiento", "movimientos")}, ${plural(b.borrows, "préstamo", "préstamos")}`)),
     el("div", { class: "two" },
-      a.nodes.length ? tree(a) : el("p", { class: "empty" }, "El árbol tipado aparece cuando el programa compila."),
+      typed ? tree(a) : el("p", { class: "empty" }, "El árbol tipado aparece cuando el programa compila."),
       el("div", { class: "own" }, own.length ? own : el("p", { class: "muted" }, "El programa no usa variables."))));
 }

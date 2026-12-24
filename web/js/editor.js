@@ -77,7 +77,7 @@ export class Editor {
     this.mark([]);
   }
 
-  /** `colors`: línea → índice de color. `gone`: líneas cuyo código ha eliminado el optimizador. */
+  /** `colors`: línea → índice de color. `gone`: líneas de la IR que no llegan al ensamblador. */
   link(colors, gone) {
     this.rows.forEach((row, i) => {
       const c = colors.get(i + 1);
@@ -85,7 +85,7 @@ export class Editor {
       const dead = gone.has(i + 1);
       row.className = cls;
       this.nums[i].className = cls || (dead ? "gone" : "");
-      this.nums[i].title = dead ? "El optimizador ha eliminado o resuelto esta línea" : "";
+      this.nums[i].title = dead ? "Esta línea no genera instrucciones propias" : "";
     });
     this.hot(this.lit);
   }
@@ -171,13 +171,12 @@ export class Editor {
     const lines = this.area.value.split("\n");
     // El compilador no cuenta la marca BOM en las columnas.
     if (line === 1 && lines[0].startsWith("\ufeff")) col++;
-    const before = lines.slice(0, line - 1).reduce((n, l) => n + l.length + 1, 0);
-    const chars = [...(lines[line - 1] ?? "")].slice(0, col - 1).join("").length;
+    const at = offset(lines, line, col - 1);
     this.area.focus({ preventScroll: true });
-    this.area.setSelectionRange(before + chars, before + chars);
+    this.area.setSelectionRange(at, at);
     this.box.scrollIntoView({ block: "nearest" });
     this.reveal(line);
-    const x = this.measure(line, chars);
+    const x = this.measure(line, at - offset(lines, line, 0));
     const { scrollLeft } = this.box;
     if (x < scrollLeft + PAD || x > scrollLeft + this.room() - 3 * MARGIN) this.box.scrollLeft = x - this.room() / 3;
   }
@@ -190,7 +189,32 @@ export class Editor {
     }
   }
 
+  /**
+   * Avanza o retrocede una página con el cursor. El navegador solo movería la vista, porque el
+   * <textarea> no tiene nada que desplazar, y `follow` la devolvería al cursor.
+   */
+  page(way, extend) {
+    const { area, box } = this;
+    const { selectionStart: from, selectionEnd: to, value } = area;
+    const back = area.selectionDirection === "backward";
+    const lines = value.split("\n");
+    const before = value.slice(0, back ? from : to).split("\n");
+    const step = way * Math.max(1, Math.floor(box.clientHeight / ROW) - 1);
+    const line = Math.min(lines.length, Math.max(1, before.length + step));
+    const at = offset(lines, line, [...before.at(-1)].length);
+    const fixed = extend ? (back ? to : from) : at;
+    area.setSelectionRange(Math.min(at, fixed), Math.max(at, fixed), at < fixed ? "backward" : "forward");
+    box.scrollTop += step * ROW;
+    this.follow();
+  }
+
   key(e) {
+    // Durante una composición (IME) las teclas son suyas; Safari solo lo indica con el código 229.
+    if (e.isComposing || e.keyCode === 229) return;
+    // Pulsar Mayús para Mayús+Tab no anula el Escape anterior.
+    if (/^(Shift|Control|Alt|AltGraph|Meta)$/.test(e.key)) return;
+    const { escaped } = this;
+    this.escaped = e.key === "Escape";
     const a = this.area;
     const { selectionStart: from, selectionEnd: to, value } = a;
     const start = value.lastIndexOf("\n", from - 1) + 1;
@@ -211,11 +235,13 @@ export class Editor {
         a.setSelectionRange(at, at);
       } else a.setSelectionRange(start, start + text.length);
     };
-    if (/^(Arrow|Home|End|Page)/.test(e.key)) this.follow();
-    if (e.key === "Escape") this.escaped = true;
-    else if (e.key === "Tab" && !e.ctrlKey && !e.altKey) {
+    if (/^(Arrow|Home|End)/.test(e.key)) this.follow();
+    else if (/^Page/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      this.page(e.key === "PageUp" ? -1 : 1, e.shiftKey);
+    } else if (e.key === "Tab" && !e.ctrlKey && !e.altKey) {
       // Escape y después Tab sale del editor.
-      if (this.escaped) { this.escaped = false; return; }
+      if (escaped) return;
       e.preventDefault();
       if (e.shiftKey) lines((l) => l.map((s) => s.replace(/^ {1,4}|^\t/, "")));
       else if (from !== to) lines((l) => l.map((s) => s && `    ${s}`));
@@ -224,15 +250,21 @@ export class Editor {
       e.preventDefault();
       const indent = /^[ \t]*/.exec(value.slice(start, from))[0];
       insert(`\n${indent}${/[{([]\s*$/.test(value.slice(start, from)) ? "    " : ""}`);
-    } else if ((e.ctrlKey || e.metaKey) && (e.key === "/" || e.code === "Slash" || (e.key === "7" && e.shiftKey))) {
-      // En el teclado español, «/» es Mayús+7.
+    } else if ((e.ctrlKey || e.metaKey) && (e.key === "/" || (e.key === "7" && e.shiftKey))) {
+      // En el teclado español «/» es Mayús+7, y en la tecla del «/» inglés está el «-» del zoom.
       e.preventDefault();
       lines((l) => {
         const all = l.every((s) => !s.trim() || /^\s*\/\//.test(s));
         return l.map((s) => all ? s.replace(/^(\s*)\/\/ ?/, "$1") : s.trim() ? s.replace(/^(\s*)/, "$1// ") : s);
       });
-    } else this.escaped = false;
+    }
   }
+}
+
+/** Posición en el texto del carácter `n` (desde 0) de una línea, o de su final si es más corta. */
+function offset(lines, line, n) {
+  const before = lines.slice(0, line - 1).reduce((sum, l) => sum + l.length + 1, 0);
+  return before + [...(lines[line - 1] ?? "")].slice(0, n).join("").length;
 }
 
 /** Columnas que ocupa un texto con tabuladores de 4. */

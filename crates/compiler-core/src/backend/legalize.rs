@@ -845,13 +845,18 @@ impl Legalizer<'_> {
         let span = self.p.intrinsic_on_line(what, self.line);
         let d = match addr {
             Operand::Imm(v) => {
-                match check_address(Platform::SoftCore, v, what == Intrinsic::MmioWrite) {
+                let write = what == Intrinsic::MmioWrite;
+                match check_address(Platform::SoftCore, v, write) {
                     Ok(()) => return true,
                     Err(why) => {
                         let title = format!("la dirección 0x{v:08x} no existe en los soft-cores");
+                        let hint = match check_address(Platform::Soc, v, write) {
+                            Ok(()) => "la pantalla, los LED y el resto del SoC requieren RV32IM".into(),
+                            Err(why) => format!("cambiar de destino no basta: {why}"),
+                        };
                         Diagnostic::error("T0003", span, title)
                             .label(why)
-                            .hint("la pantalla, los LED y el resto del SoC requieren RV32IM")
+                            .hint(hint)
                     }
                 }
             }
@@ -861,7 +866,7 @@ impl Legalizer<'_> {
                 "la dirección de E/S debe ser constante en los soft-cores",
             )
             .label("se calcula al ejecutar")
-            .hint("usa una `const`; con -O1 o -O2 también sirve una variable que no cambia"),
+            .hint("usa una `const` (con -O1 o -O2 también sirve una variable que no cambia) o compila para RV32IM"),
         };
         self.errors.push(d);
         false
