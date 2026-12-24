@@ -228,7 +228,8 @@ fn render_one(out: &mut String, d: &Diagnostic, lines: &[&str], file: &str) {
     let _ = writeln!(out, "{blank}--> {file}:{}:{}", d.span.line, d.span.col);
     let _ = writeln!(out, "{blank} |");
     let mut previous = 0;
-    // Primera columna visible: en las líneas muy largas, un poco antes de la marca.
+    // Columnas ocultas a la izquierda: en las líneas muy largas se empieza un poco antes de la
+    // marca principal o, si está en otra línea, de la primera.
     let mut from = 0;
     for (i, m) in marks.iter().enumerate() {
         let (line, col, len, main, text) = *m;
@@ -237,10 +238,10 @@ fn render_one(out: &mut String, d: &Diagnostic, lines: &[&str], file: &str) {
                 out.push_str("...\n");
             }
             let src = lines.get(line as usize - 1).copied().unwrap_or("");
-            let first = marks.iter().filter(|m| m.0 == line).map(|m| m.1).min();
-            let first = first.unwrap_or(1) as usize;
-            from = if first + 20 > MAX_WIDTH {
-                first - 40
+            let here = marks.iter().filter(|m| m.0 == line);
+            let anchor = here.map(|m| (!m.3, m.1)).min().map_or(1, |m| m.1) as usize;
+            from = if anchor + 20 > MAX_WIDTH {
+                anchor - 40
             } else {
                 0
             };
@@ -249,8 +250,9 @@ fn render_one(out: &mut String, d: &Diagnostic, lines: &[&str], file: &str) {
         }
         previous = line;
         // La elipsis inicial ocupa una columna.
+        let hidden = from > 0 && col as usize <= from;
         let col = (col.max(1) as usize).saturating_sub(from) + (from > 0) as usize;
-        if col > MAX_WIDTH {
+        if hidden || col > MAX_WIDTH {
             let _ = writeln!(out, "{blank} | (columna {}) {text}", m.1);
             continue;
         }

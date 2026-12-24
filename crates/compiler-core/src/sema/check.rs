@@ -1205,14 +1205,15 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 Some(w) => self.check(e, w, "un elemento del array"),
                 None => {
                     let v = self.expr(e, None);
-                    want = Some(v.ty.clone());
+                    // Un `return` o un `break` no dice de qué tipo son los demás.
+                    want = (self.shallow(&v.ty) != Ty::Never).then(|| v.ty.clone());
                     v
                 }
             };
             ok &= self.shallow(&v.ty) != Ty::Error;
             out.push(v);
         }
-        let elem = want.unwrap_or(Ty::Error);
+        let elem = want.unwrap_or(Ty::Never);
         let elem_ty = self.shallow(&elem);
         if !ok || !self.storable(&elem_ty, span) || !self.fits(&elem_ty, items.len() as u32, span) {
             return error(span);
@@ -1555,9 +1556,11 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 ty = Ty::Error;
             }
         }
-        if ty != Ty::Error && !self.unify(&x, &y) {
-            self.mismatch(b.span, &x, &y, "el rango del `for`");
-            ty = Ty::Error;
+        if ty != Ty::Error {
+            ty = self.join(&x, &y).unwrap_or_else(|| {
+                self.mismatch(b.span, &x, &y, "el rango del `for`");
+                Ty::Error
+            });
         }
         if ty == Ty::Never {
             ty = Ty::Error;
