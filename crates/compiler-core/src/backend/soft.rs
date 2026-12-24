@@ -152,7 +152,11 @@ pub(super) fn generate(
                 format!("el programa ocupa {words} palabras y la BRAM solo tiene {IMEM_WORDS}"),
             )
             .label("no cabe en el soft-core")
-            .hint("prueba con -O2, simplifica el programa o usa RV32IM"),
+            .hint(if level < 2 {
+                "prueba con -O2, simplifica el programa o usa RV32IM"
+            } else {
+                "simplifica el programa o usa RV32IM"
+            }),
         );
     }
     let names: Vec<String> = (0..32u8)

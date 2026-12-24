@@ -417,20 +417,27 @@ impl Lexer<'_> {
                     self.take_while(char::is_whitespace);
                 }
                 Some('\\') => match self.escape(at) {
-                    Some('\0') => {
-                        let span = self.since(at);
-                        self.diags.push(
-                            Diagnostic::error("L0008", span, "una cadena no puede contener `\\0`")
-                                .label("las cadenas de `.rodata` terminan en el primer cero"),
-                        );
-                    }
+                    Some('\0') => self.zero_in_string(at),
                     c => s.extend(c),
                 },
-                Some('\0') => {}
+                Some('\0') => self.zero_in_string(at),
                 Some(c) => s.push(c),
             }
         }
         Some(Tok::Str(s.into()))
+    }
+
+    fn zero_in_string(&mut self, at: Span) {
+        let span = self.since(at);
+        self.diags.push(
+            Diagnostic::error(
+                "L0008",
+                span,
+                "una cadena no puede contener el carácter cero",
+            )
+            .label("las cadenas de `.rodata` terminan en el primer cero")
+            .hint("quítalo de la cadena, o imprímelo aparte con `print_char(0)`"),
+        );
     }
 
     fn char_or_lifetime(&mut self, start: Span) -> Option<Tok> {

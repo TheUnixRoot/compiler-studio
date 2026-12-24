@@ -3,6 +3,7 @@
 //! La biblioteca es determinista y no hace E/S. Ninguna entrada debe provocar un `panic`.
 
 pub mod ast;
+pub mod astview;
 pub mod backend;
 pub mod devices;
 pub mod diag;
@@ -61,7 +62,8 @@ fn check_here(source: &str) -> Checked {
             .label(format!(
                 "ocupa {} bytes y el máximo son {MAX_SOURCE}",
                 source.len()
-            )),
+            ))
+            .hint("reduce el programa: suele deberse a tablas o código repetido"),
         );
     } else {
         let toks = lexer::lex(source, &mut diags);
@@ -84,6 +86,7 @@ pub struct Compilation {
     pub program: Option<tast::TProgram>,
     pub diagnostics: Vec<Diagnostic>,
     pub borrow: sema::BorrowReport,
+    pub ast: astview::Summary,
     /// IR recién generada y tras optimizar.
     pub ir_before: Option<ir::Module>,
     pub ir_after: Option<ir::Module>,
@@ -100,6 +103,7 @@ pub fn compile(source: &str, target: TargetArch, level: u8) -> Compilation {
         program: None,
         diagnostics,
         borrow: sema::BorrowReport::default(),
+        ast: astview::Summary::default(),
         ir_before: None,
         ir_after: None,
         opt: opt::OptStats::default(),
@@ -110,6 +114,7 @@ pub fn compile(source: &str, target: TargetArch, level: u8) -> Compilation {
         let mut out = empty(c.diagnostics);
         out.borrow = c.borrow;
         if let Some(p) = c.program {
+            out.ast = astview::summary(&p);
             let before = lower::lower(&p);
             let mut after = before.clone();
             let no_calls = target.is_soft();

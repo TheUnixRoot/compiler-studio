@@ -10,8 +10,8 @@
 | H1 Frontend + oráculo | hecho |
 | H2 IR + optimizador | hecho |
 | H3 Backends + VMs + invariante de oro | hecho |
-| H4 Servidor + API + CLI | en curso |
-| H5 Web | pendiente |
+| H4 Servidor + API + CLI | hecho |
+| H5 Web | en curso |
 | H6 Empaquetado y CI | pendiente |
 | H7 Revisión adversarial + README | pendiente |
 
@@ -41,3 +41,7 @@
   sin discrepancias.
 - **Constantes en los soft-cores**: `backend/constants.rs` busca la secuencia más corta de sumas y
   duplicaciones; las que se repiten o están en bucles se llevan a la entrada.
+- **API**: `/api/compile` y `/api/run` devuelven lo mismo que `--emit json` y `run --json`
+  (`report.rs`). El trabajo pesado va a `spawn_blocking` con un semáforo; máximo 50 M ciclos.
+  Que el programa no compile no es un error HTTP: `200` con `ok: false` y diagnósticos.
+- **Códigos de salida de la CLI**: 1 no compila, 2 uso, 3 error de ejecución, 4 sin verificar.

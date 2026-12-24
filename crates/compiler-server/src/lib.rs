@@ -1,1 +1,16 @@
-//! compiler-server
+//! Servidor web y CLI de compiler-studio.
+
+pub mod api;
+pub mod assets;
+pub mod cli;
+pub mod report;
+
+use axum::Router;
+
+/// Aplicación completa: API bajo `/api` e interfaz web en el resto de rutas.
+pub fn app() -> Router {
+    Router::new()
+        .nest("/api", api::router())
+        .fallback(assets::serve)
+        .layer(axum::middleware::map_response(assets::security_headers))
+}

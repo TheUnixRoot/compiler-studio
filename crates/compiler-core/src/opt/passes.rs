@@ -578,25 +578,62 @@ enum Key {
 }
 
 impl Key {
-    fn mentions(&self, r: Reg) -> bool {
-        let r = Operand::Reg(r);
+    fn regs(&self) -> [Option<Reg>; 2] {
         match self {
-            Key::Bin(_, a, b) => *a == r || *b == r,
-            Key::Lea(a) | Key::Mem(a) => matches!(a.base, Base::Reg(b) if Operand::Reg(b) == r),
-            Key::Str(_) => false,
+            Key::Bin(_, a, b) => [a.reg(), b.reg()],
+            Key::Lea(a) | Key::Mem(a) => match a.base {
+                Base::Reg(r) => [Some(r), None],
+                _ => [None, None],
+            },
+            Key::Str(_) => [None, None],
         }
     }
 }
 
-type Table = HashMap<Key, Operand>;
+/// Contenido de memoria que se recuerda como mucho.
+const MAX_MEMORY: usize = 256;
 
-fn forget_reg(t: &mut Table, r: Reg) {
-    t.retain(|k, v| *v != Operand::Reg(r) && !k.mentions(r));
+/// Expresiones disponibles y dónde está su valor.
+#[derive(Clone, Default)]
+struct Table {
+    values: HashMap<Key, Operand>,
+    memory: HashMap<Key, Operand>,
+    /// Entradas en las que interviene cada registro; puede contener alguna ya olvidada.
+    users: HashMap<Reg, Vec<Key>>,
+}
+
+impl Table {
+    fn map(&mut self, k: &Key) -> &mut HashMap<Key, Operand> {
+        match k {
+            Key::Mem(_) => &mut self.memory,
+            _ => &mut self.values,
+        }
+    }
+    fn get(&mut self, k: &Key) -> Option<Operand> {
+        self.map(k).get(k).copied()
+    }
+    fn insert(&mut self, k: Key, v: Operand) {
+        if self.memory.len() >= MAX_MEMORY {
+            self.memory.clear();
+        }
+        for r in k.regs().into_iter().chain([v.reg()]).flatten() {
+            self.users.entry(r).or_default().push(k);
+        }
+        self.map(&k).insert(k, v);
+    }
+    fn forget_reg(&mut self, r: Reg) {
+        for k in self.users.remove(&r).unwrap_or_default() {
+            let mentions = k.regs().contains(&Some(r));
+            if mentions || self.get(&k) == Some(Operand::Reg(r)) {
+                self.map(&k).remove(&k);
+            }
+        }
+    }
 }
 
 /// Olvida lo que pudo cambiar al escribir en `to` (o en cualquier sitio accesible, si es `None`).
 fn forget_memory(t: &mut Table, to: Option<Addr>, escaped: &[bool]) {
-    t.retain(|k, _| {
+    t.memory.retain(|k, _| {
         let Key::Mem(a) = k else { return true };
         match (a.base, to.map(|t| t.base)) {
             (Base::Global(_), _) => false,
@@ -619,7 +656,7 @@ pub fn cse(f: &mut Func) -> u32 {
         // Con un único predecesor, lo que valía a su salida sigue valiendo aquí.
         let mut t = match preds[b][..] {
             [p] => done[p].clone().unwrap_or_default(),
-            _ => Table::new(),
+            _ => Table::default(),
         };
         for x in &mut f.blocks[b].insts {
             let key = match &x.inst {
@@ -633,14 +670,13 @@ pub fn cse(f: &mut Func) -> u32 {
                 _ => None,
             };
             if let (Some(k), Some(dst)) = (key, x.inst.def()) {
-                if let Some(v) = t.get(&k) {
-                    let src = *v;
+                if let Some(src) = t.get(&k) {
                     x.inst = Inst::Copy { dst, src };
-                    forget_reg(&mut t, dst);
+                    t.forget_reg(dst);
                     n += 1;
                 } else {
-                    forget_reg(&mut t, dst);
-                    if !k.mentions(dst) {
+                    t.forget_reg(dst);
+                    if !k.regs().contains(&Some(dst)) {
                         t.insert(k, Operand::Reg(dst));
                     }
                 }
@@ -655,7 +691,7 @@ pub fn cse(f: &mut Func) -> u32 {
                 _ => {}
             }
             if let Some(d) = x.inst.def() {
-                forget_reg(&mut t, d);
+                t.forget_reg(d);
             }
         }
         done[b] = Some(t);
