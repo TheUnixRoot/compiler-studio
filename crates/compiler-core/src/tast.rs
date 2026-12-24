@@ -343,8 +343,8 @@ pub enum ProjKind {
 pub enum Scrutinee {
     /// Entero o `bool`.
     Value(Box<TExpr>),
-    /// Enum, inspeccionado sin moverlo.
-    Place(Place),
+    /// Enum, inspeccionado sin moverlo. Con `match &x` o `match &mut x`, qué préstamo se pidió.
+    Place(Place, Option<bool>),
 }
 
 #[derive(Debug)]
@@ -471,7 +471,7 @@ impl TExpr {
             TExprKind::Match(s, arms) => {
                 match s {
                     Scrutinee::Value(e) => e.visit(f),
-                    Scrutinee::Place(p) => p.visit(f),
+                    Scrutinee::Place(p, _) => p.visit(f),
                 }
                 for a in arms {
                     a.guard.iter().for_each(|g| g.visit(f));

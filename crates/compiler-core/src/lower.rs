@@ -1127,7 +1127,7 @@ impl<'a, 'p> FnCx<'a, 'p> {
                     ty: &e.ty,
                 }
             }
-            Scrutinee::Place(p) => {
+            Scrutinee::Place(p, _) => {
                 let loc = self.place(p);
                 let addr = self.address(loc);
                 self.line = line;

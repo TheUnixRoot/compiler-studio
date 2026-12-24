@@ -1609,9 +1609,13 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 return error(span);
             }
             (Ty::Enum(_), kind) => {
+                let mut borrow = None;
                 let mut p = match kind {
                     TExprKind::Read(p) => p,
-                    TExprKind::Ref(_, p) if by_ref.is_some() => p,
+                    TExprKind::Ref(m, p) if by_ref.is_some() => {
+                        borrow = Some(m);
+                        p
+                    }
                     kind => {
                         let l = self.hidden(scrut.ty.clone(), s.span);
                         let v = TExpr {
@@ -1632,7 +1636,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     // Se mira el valor en su sitio: capturar el dato lo copia.
                     p.ty = ty.clone();
                 }
-                Scrutinee::Place(p)
+                Scrutinee::Place(p, borrow)
             }
             (Ty::Bool | Ty::I32 | Ty::U32 | Ty::IntVar(_), kind) => {
                 Scrutinee::Value(Box::new(TExpr { kind, ..scrut }))
