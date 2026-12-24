@@ -326,7 +326,7 @@ impl View<'_> {
                         self.expr(e);
                         e.ty.clone()
                     }
-                    Scrutinee::Place(p) => {
+                    Scrutinee::Place(p, _) => {
                         self.item("leer", self.place(p), self.ty(&p.ty), p.span.line);
                         self.nested(|v| v.place_parts(p));
                         p.ty.clone()

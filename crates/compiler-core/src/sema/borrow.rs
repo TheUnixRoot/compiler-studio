@@ -7,7 +7,8 @@
 //! - mover un valor no `Copy` impide volver a usarlo;
 //! - un `&mut x` no convive con ningún otro préstamo de `x`. El préstamo que se guarda en una
 //!   variable dura hasta que termina el ámbito de esa variable; el que se pasa a una función, hasta
-//!   que esta vuelve;
+//!   que esta vuelve; el de un valor temporal, hasta que se ha usado;
+//! - la guarda de un `match` solo puede leer el valor examinado y lo que captura el patrón;
 //! - una referencia no puede sobrevivir a su dueño.
 
 use super::Sig;
@@ -18,8 +19,12 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-/// Nodos visitados como máximo: acota los bucles anidados, que se analizan dos veces.
-const BUDGET: u32 = 4_000_000;
+/// Trabajo máximo, en entradas del estado recorridas: acota los bucles anidados, que se analizan
+/// varias veces. Son unos dos segundos.
+const BUDGET: u32 = 400_000_000;
+/// Lo que cuestan, en la misma unidad, visitar un nodo y copiar o buscar una entrada.
+const NODE_COST: usize = 30;
+const ENTRY_COST: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,14 +93,19 @@ fn overlap(a: &[Step], b: &[Step]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y)
 }
 
-/// Quién mantiene vivo un préstamo.
-type Holder = Option<LocalId>;
+/// Quién mantiene vivo un préstamo. Los que no son variables se numeran por orden de creación.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Holder {
+    /// Una llamada cuyos argumentos aún se están evaluando.
+    Call(u32),
+    /// Un `match` mientras se evalúa una guarda.
+    Guard(u32),
+    Var(LocalId),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LoanKey {
     holder: Holder,
-    /// Orden de creación de los temporales; 0 en los guardados en variables.
-    temp: u32,
     owner: LocalId,
     path: Path,
     mutable: bool,
@@ -103,23 +113,63 @@ struct LoanKey {
 
 type MoveKey = (LocalId, Path);
 
-#[derive(Clone, Debug, Default)]
-struct State {
-    moved: BTreeMap<MoveKey, Span>,
-    loans: BTreeMap<LoanKey, Span>,
+#[derive(Clone, Copy, Debug)]
+struct Moved {
+    at: Span,
+    /// Nivel del bucle en cuya vuelta anterior se movió; 0 si fue en este mismo recorrido.
+    lap: u32,
 }
 
-impl State {
-    /// Añade lo de `other`. Devuelve si había algo nuevo.
-    fn join(&mut self, other: &State) -> bool {
-        let before = (self.moved.len(), self.loans.len());
-        for (k, v) in &other.moved {
-            self.moved.entry(k.clone()).or_insert(*v);
+/// Los mapas se comparten al bifurcar y solo se copian si una rama los cambia.
+#[derive(Clone, Debug, Default)]
+struct State {
+    moved: Rc<BTreeMap<MoveKey, Moved>>,
+    loans: Rc<BTreeMap<LoanKey, Span>>,
+}
+
+/// Mapa listo para modificarse. Si estaba compartido, la copia se descuenta de `budget`.
+fn own<'m, K: Ord + Clone, V: Clone>(
+    map: &'m mut Rc<BTreeMap<K, V>>,
+    budget: &mut u32,
+) -> &'m mut BTreeMap<K, V> {
+    if Rc::strong_count(map) > 1 {
+        spend(budget, map.len() * ENTRY_COST);
+    }
+    Rc::make_mut(map)
+}
+
+fn spend(budget: &mut u32, work: usize) {
+    *budget = budget.saturating_sub(work.min(u32::MAX as usize) as u32);
+}
+
+/// Añade a `into` lo que le falta de `other`. Devuelve si había algo nuevo.
+fn absorb<K: Ord + Clone, V: Clone>(
+    into: &mut Rc<BTreeMap<K, V>>,
+    other: &Rc<BTreeMap<K, V>>,
+    budget: &mut u32,
+) -> bool {
+    if Rc::ptr_eq(into, other) {
+        return false;
+    }
+    spend(budget, other.len() * ENTRY_COST);
+    let new: Vec<(K, V)> = other
+        .iter()
+        .filter(|(k, _)| !into.contains_key(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if new.is_empty() {
+        return false;
+    }
+    own(into, budget).extend(new);
+    true
+}
+
+/// Cambia el nivel de los movimientos marcados con `from`.
+fn relabel(moved: &mut Rc<BTreeMap<MoveKey, Moved>>, from: u32, to: u32, budget: &mut u32) {
+    if moved.values().any(|m| m.lap == from) {
+        for m in own(moved, budget).values_mut().filter(|m| m.lap == from) {
+            m.lap = to;
         }
-        for (k, v) in &other.loans {
-            self.loans.entry(k.clone()).or_insert(*v);
-        }
-        before != (self.moved.len(), self.loans.len())
     }
 }
 
@@ -148,8 +198,20 @@ struct LoopCx {
     breaks: Option<State>,
     continues: Option<State>,
     prov: Prov,
-    /// Profundidad de ámbito fuera del bucle.
+    /// Valores de `depth`, `live` y `temps` fuera del bucle.
     depth: u32,
+    live: usize,
+    temps: u32,
+}
+
+/// Lugar que examina un `match`.
+#[derive(Clone, Copy)]
+struct Subject<'a> {
+    local: LocalId,
+    path: &'a Path,
+    place: &'a Place,
+    /// Escrito `match &mut x`.
+    mutable: bool,
 }
 
 struct Checker<'a> {
@@ -160,7 +222,13 @@ struct Checker<'a> {
     state: Option<State>,
     depth: u32,
     local_depth: Vec<u32>,
-    scopes: Vec<Vec<LocalId>>,
+    /// Variables declaradas que siguen vivas, y cuántas había al declarar cada una.
+    live: usize,
+    born: Vec<usize>,
+    /// Capturas del patrón cuya guarda se está evaluando.
+    guarded: Vec<LocalId>,
+    /// Referencias por las que pasa un lugar cuyos índices se están evaluando.
+    indexing: Vec<LocalId>,
     loops: Vec<LoopCx>,
     temps: u32,
     budget: &'a mut u32,
@@ -188,7 +256,10 @@ pub(super) fn check(
             state: Some(State::default()),
             depth: 0,
             local_depth: vec![0; f.locals.len()],
-            scopes: Vec::new(),
+            live: 0,
+            born: vec![0; f.locals.len()],
+            guarded: Vec::new(),
+            indexing: Vec::new(),
             loops: Vec::new(),
             temps: 0,
             budget: &mut budget,
@@ -202,7 +273,7 @@ pub(super) fn check(
             },
             checks: 0,
         };
-        if run {
+        if run && *c.budget > 0 {
             c.function();
         }
         c.variables();
@@ -222,12 +293,13 @@ fn direct(steps: &[Step]) -> bool {
 
 impl<'a> Checker<'a> {
     fn function(&mut self) {
-        self.scopes.push(Vec::new());
-        self.depth = 1;
-        for &p in &self.f.params {
+        let f = self.f;
+        for &p in &f.params {
+            // Lo que guarda un parámetro `&T` viene de quien llama: vive más que los demás.
+            self.depth = !matches!(f.locals[p].ty, Ty::Ref(..)) as u32;
             self.declare(p);
         }
-        let f = self.f;
+        self.depth = 1;
         self.block(&f.body);
         if *self.budget == 0 {
             self.diags.push(
@@ -336,9 +408,8 @@ impl<'a> Checker<'a> {
 
     fn declare(&mut self, l: LocalId) {
         self.local_depth[l] = self.depth;
-        if let Some(s) = self.scopes.last_mut() {
-            s.push(l);
-        }
+        self.born[l] = self.live;
+        self.live += 1;
         let info = &self.f.locals[l];
         let kind = if self.types.is_copy(&info.ty) {
             "Copy"
@@ -357,32 +428,78 @@ impl<'a> Checker<'a> {
     }
 
     fn forget(&mut self, l: LocalId) {
-        if let Some(s) = &mut self.state {
-            s.moved.retain(|(o, _), _| *o != l);
-            s.loans.retain(|k, _| k.holder != Some(l) && k.owner != l);
+        let Some(s) = &mut self.state else { return };
+        spend(self.budget, s.moved.len() + s.loans.len());
+        let ended = |k: &LoanKey| k.owner == l || k.holder == Holder::Var(l);
+        if s.moved.keys().any(|(o, _)| *o == l) {
+            own(&mut s.moved, self.budget).retain(|(o, _), _| *o != l);
+        }
+        if s.loans.keys().any(ended) {
+            own(&mut s.loans, self.budget).retain(|k, _| !ended(k));
+        }
+    }
+
+    /// El temporal de un lugar tiene un solo uso: cuando acaba, lo que tenía prestado queda libre.
+    fn release(&mut self, p: &Place) {
+        let (Root::Temp(l, _), Some(s)) = (&p.root, &mut self.state) else {
+            return;
+        };
+        spend(self.budget, s.loans.len());
+        let held = |k: &LoanKey| k.holder == Holder::Var(*l);
+        if s.loans.keys().any(held) {
+            own(&mut s.loans, self.budget).retain(|k, _| !held(k));
         }
     }
 
     /// Ejecuta `f` en un ámbito nuevo. El resultado no puede apuntar a sus variables.
     fn scoped(&mut self, f: impl FnOnce(&mut Self) -> Prov) -> Prov {
-        self.scopes.push(Vec::new());
+        let mark = self.live;
         self.depth += 1;
         let prov = f(self);
         self.depth -= 1;
-        for o in &prov {
-            self.check_lifetime(o, self.depth);
+        let prov = self.leave(prov, self.depth);
+        if self.live > mark {
+            self.end_since(mark, self.temps);
+            self.live = mark;
         }
-        for l in self.scopes.pop().unwrap_or_default() {
-            self.forget(l);
+        prov
+    }
+
+    /// Olvida las variables y los préstamos temporales posteriores a esas marcas.
+    fn end_since(&mut self, live: usize, temps: u32) {
+        let Some(s) = &mut self.state else { return };
+        spend(self.budget, s.moved.len() + s.loans.len());
+        let born = &self.born;
+        let ended = |k: &LoanKey| {
+            born[k.owner] >= live
+                || match k.holder {
+                    Holder::Var(h) => born[h] >= live,
+                    Holder::Call(n) | Holder::Guard(n) => n > temps,
+                }
+        };
+        if s.moved.keys().any(|(o, _)| born[*o] >= live) {
+            own(&mut s.moved, self.budget).retain(|(o, _), _| born[*o] < live);
+        }
+        if s.loans.keys().any(ended) {
+            own(&mut s.loans, self.budget).retain(|k, _| !ended(k));
+        }
+    }
+
+    /// Saca un valor al ámbito `depth`: comprueba que sus dueños llegan vivos y olvida a los demás.
+    fn leave(&mut self, prov: Prov, depth: u32) -> Prov {
+        for o in &prov {
+            self.check_lifetime(o, depth);
         }
         prov.into_iter()
-            .filter(|o| self.local_depth[o.owner] <= self.depth)
+            .filter(|o| self.local_depth[o.owner] <= depth)
             .collect()
     }
 
     /// El dueño del préstamo debe vivir al menos hasta el ámbito `depth`.
     fn check_lifetime(&mut self, o: &Origin, depth: u32) {
-        if self.local_depth[o.owner] <= depth {
+        // A través de una referencia se presta lo apuntado, que ya figura con su propio dueño.
+        let outlives = self.local_depth[o.owner] <= depth || !direct(&o.path);
+        if outlives || self.state.is_none() {
             return;
         }
         let l = &self.f.locals[o.owner];
@@ -431,67 +548,72 @@ impl<'a> Checker<'a> {
                 Some(*l)
             }
         };
+        let mark = self.indexing.len();
         for proj in &p.proj {
-            if let ProjKind::Index(i, _) = &proj.kind {
-                self.expr(i, false);
+            match &proj.kind {
+                ProjKind::Index(i, _) => {
+                    self.expr(i, false);
+                }
+                ProjKind::Deref(_) => self.indexing.extend(local),
+                ProjKind::Field(_) => {}
             }
         }
+        self.indexing.truncate(mark);
         local
     }
 
     fn access(&mut self, local: LocalId, path: &Path, p: &Place, how: Access) {
         self.checks = self.checks.saturating_add(1);
         let Some(state) = &self.state else { return };
+        spend(self.budget, state.moved.len() + state.loans.len());
         let f = self.f;
-        let info = &f.locals[local];
-        let what = self.show(local, path);
 
         // 1. ¿Sigue teniendo valor?
-        let hit = state
-            .moved
-            .iter()
-            .map(|((o, m), at)| (*o, m, *at))
-            .find(|(o, m, _)| {
-                let relevant = if how == Access::Write {
-                    // Asignar entero lo que se movió es válido; asignar una parte, no.
-                    m.len() < path.len() && path.starts_with(m)
-                } else {
-                    overlap(m, path)
-                };
-                *o == local && relevant
-            });
-        if let Some((_, m, at)) = hit {
-            let moved = self.show(local, m);
-            let ty = self.types.show(&info.ty).to_string();
-            let verb = match how {
-                Access::Write => "asignación a una parte de",
-                Access::Shared | Access::Mut => "préstamo de",
-                _ => "uso de",
-            };
-            let partial = m.len() > path.len();
-            let mut d =
-                Diagnostic::error("E0382", p.span, format!("{verb} un valor movido: `{what}`"));
-            d = if at.start >= p.span.start {
-                d.label("se movió en la vuelta anterior del bucle")
-                    .also(at, "se mueve aquí, dentro de un bucle")
-                    .hint("mueve el valor fuera del bucle, o presta con `&` en lugar de moverlo")
+        let hit = state.moved.iter().find(|((o, m), _)| {
+            let relevant = if how == Access::Write {
+                // Asignar entero lo que se movió es válido; asignar una parte, no.
+                m.len() < path.len() && path.starts_with(m)
             } else {
-                d.label(if partial {
-                    format!("`{moved}` ya se había movido")
-                } else {
-                    "se usa después de haberse movido".to_owned()
-                })
-                .also(at, format!("`{moved}` se movió aquí"))
-                .hint(format!(
-                    "`{ty}` no es `Copy`: pásalo por referencia con `&` si quieres seguir usándolo"
-                ))
+                overlap(m, path)
             };
+            *o == local && relevant
+        });
+        if let Some(((_, m), moved)) = hit {
+            let d = self.use_after_move(local, path, p, how, m, *moved);
             self.diags.push(d);
             return;
         }
 
         // 2. ¿Se puede modificar?
         if matches!(how, Access::Write | Access::Mut) && !self.check_mutable(local, path, p, how) {
+            return;
+        }
+        if !matches!(how, Access::Read | Access::Shared) && self.guarded.contains(&local) {
+            let what = self.show(local, path);
+            let (code, verb) = if how == Access::Move {
+                ("E0507", "mover")
+            } else {
+                ("E0510", "modificar")
+            };
+            let msg = format!("no se puede {verb} `{what}` en la guarda del `match`");
+            self.diags.push(
+                Diagnostic::error(code, p.span, msg)
+                    .label("la guarda solo puede leer lo que captura el patrón")
+                    .hint("hazlo en el cuerpo del brazo, cuando ya se ha elegido"),
+            );
+            return;
+        }
+        if how == Access::Write && path.is_empty() && self.indexing.contains(&local) {
+            let what = self.show(local, path);
+            self.diags.push(
+                Diagnostic::error(
+                    "E0510",
+                    p.span,
+                    format!("no se puede asignar a `{what}` dentro de un índice"),
+                )
+                .label("el array se alcanza a través de esta referencia")
+                .hint("calcula el índice antes, en otra sentencia"),
+            );
             return;
         }
 
@@ -503,13 +625,20 @@ impl<'a> Checker<'a> {
             .iter()
             .find(|(k, _)| k.owner == local && (k.mutable || !shared_ok) && overlap(&k.path, path));
         if let Some((k, at)) = hit {
+            let what = self.show(local, path);
             let kind = if k.mutable { "`&mut`" } else { "`&`" };
             let owner = self.show(local, &k.path);
+            let in_guard = matches!(k.holder, Holder::Guard(_));
             let (code, msg, label) = match how {
                 Access::Read => (
                     "E0503",
                     format!("no se puede usar `{what}`: está prestado como `&mut`"),
                     "se usa mientras está prestado",
+                ),
+                Access::Write | Access::Mut if in_guard => (
+                    "E0510",
+                    format!("no se puede modificar `{what}` en la guarda del `match`"),
+                    "el `match` aún lo está examinando",
                 ),
                 Access::Write => (
                     "E0506",
@@ -537,19 +666,74 @@ impl<'a> Checker<'a> {
                     "préstamo compartido",
                 ),
             };
-            let holder = k.holder.map(|h| f.locals[h].name.clone());
-            let mut d = Diagnostic::error(code, p.span, msg).label(label);
-            d = d.also(*at, format!("`{owner}` se presta aquí con {kind}"));
-            d = match holder {
-                Some(h) if !h.is_empty() => d.hint(format!(
-                    "el préstamo dura hasta el final del ámbito de `{h}`; ciérralo antes con `{{ … }}`"
-                )),
-                _ => d.hint(
-                    "el préstamo dura hasta que termina la llamada; hazlo en dos sentencias",
-                ),
+            let taken = if in_guard {
+                format!("el `match` examina aquí `{owner}`")
+            } else {
+                format!("`{owner}` se presta aquí con {kind}")
             };
-            self.diags.push(d);
+            let hint = match k.holder {
+                Holder::Var(h) if !f.locals[h].name.is_empty() => format!(
+                    "el préstamo dura hasta el final del ámbito de `{}`; ciérralo antes con `{{ … }}`",
+                    f.locals[h].name
+                ),
+                Holder::Var(_) => "el préstamo dura mientras se usa el valor temporal; guarda antes \
+                    en una variable lo que necesites"
+                    .to_owned(),
+                Holder::Call(_) => "el préstamo dura hasta que termina la llamada; hazlo en dos \
+                    sentencias"
+                    .to_owned(),
+                Holder::Guard(_) => "hazlo antes del `match` o en el cuerpo del brazo".to_owned(),
+            };
+            self.diags.push(
+                Diagnostic::error(code, p.span, msg)
+                    .label(label)
+                    .also(*at, taken)
+                    .hint(hint),
+            );
         }
+    }
+
+    /// Error por usar `path` cuando `gone`, que lo solapa, ya se movió.
+    fn use_after_move(
+        &self,
+        local: LocalId,
+        path: &[Step],
+        p: &Place,
+        how: Access,
+        gone: &[Step],
+        moved: Moved,
+    ) -> Diagnostic {
+        let info = &self.f.locals[local];
+        let (what, gone_name) = (self.show(local, path), self.show(local, gone));
+        let verb = match how {
+            Access::Write => "asignación a una parte de",
+            Access::Shared | Access::Mut => "préstamo de",
+            _ => "uso de",
+        };
+        let msg = format!("{verb} un valor movido: `{what}`");
+        let mut d = Diagnostic::error("E0382", p.span, msg);
+        d = if moved.lap > 0 {
+            d.label("se movió en la vuelta anterior del bucle")
+                .also(moved.at, "se mueve aquí, dentro de un bucle")
+        } else {
+            d.label(if gone.len() > path.len() {
+                format!("`{gone_name}` ya se había movido")
+            } else {
+                "se usa después de haberse movido".to_owned()
+            })
+            .also(moved.at, format!("`{gone_name}` se movió aquí"))
+        };
+        d.hint(if how == Access::Write {
+            format!("guarda el valor en una variable y vuelve a asignar `{gone_name}` entero")
+        } else if let Ty::Ref(true, _) = info.ty {
+            // No hay `&&mut T`: solo sirve prestar de nuevo lo apuntado.
+            format!("en lugar de moverlo, vuelve a prestarlo en un bloque: `{{ let r = &mut *{gone_name}; … }}`")
+        } else if moved.lap > 0 {
+            "mueve el valor fuera del bucle, o presta con `&` en lugar de moverlo".to_owned()
+        } else {
+            let ty = self.types.show(&info.ty);
+            format!("`{ty}` no es `Copy`: pásalo por referencia con `&` si quieres seguir usándolo")
+        })
     }
 
     fn check_mutable(&mut self, local: LocalId, path: &[Step], p: &Place, how: Access) -> bool {
@@ -624,6 +808,12 @@ impl<'a> Checker<'a> {
 
     /// Leer un lugar como valor: copia o movimiento.
     fn read(&mut self, p: &'a Place) -> Prov {
+        let prov = self.read_place(p);
+        self.release(p);
+        prov
+    }
+
+    fn read_place(&mut self, p: &'a Place) -> Prov {
         let Some(local) = self.walk_place(p, false) else {
             return Vec::new();
         };
@@ -654,7 +844,11 @@ impl<'a> Checker<'a> {
             self.diags.push(
                 Diagnostic::error(code, p.span, msg)
                     .label(format!("`{ty}` no es `Copy`"))
-                    .hint("préstalo con `&`, copia sus campos, o añade `#[derive(Clone, Copy)]` al tipo"),
+                    .hint(if self.can_be_copy(&p.ty) {
+                        "préstalo con `&`, copia sus campos, o añade `#[derive(Clone, Copy)]` al tipo"
+                    } else {
+                        "préstalo con `&` o copia por separado las partes que necesites"
+                    }),
             );
             return Vec::new();
         }
@@ -669,19 +863,51 @@ impl<'a> Checker<'a> {
             p.span,
             format!("`{shown}` se mueve (`{ty}` no es `Copy`)"),
         );
-        if let Some(s) = &mut self.state {
-            s.moved.entry((local, path)).or_insert(p.span);
-        }
+        self.mark_moved(local, path, p.span);
         prov
     }
 
-    fn held_by(&self, l: LocalId) -> Prov {
+    /// ¿Bastaría con añadir `#[derive(Clone, Copy)]` al tipo?
+    fn can_be_copy(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Struct(id) => {
+                let mut fields = self.types.structs[*id].fields.iter();
+                fields.all(|(_, t)| self.types.is_copy(t))
+            }
+            Ty::Enum(_) => true,
+            _ => false,
+        }
+    }
+
+    fn mark_moved(&mut self, local: LocalId, path: Path, at: Span) {
+        if let Some(s) = &mut self.state {
+            let moved = Moved { at, lap: 0 };
+            own(&mut s.moved, self.budget)
+                .entry((local, path))
+                .or_insert(moved);
+        }
+    }
+
+    fn lend(&mut self, holder: Holder, o: Origin) {
+        if let Some(s) = &mut self.state {
+            let key = LoanKey {
+                holder,
+                owner: o.owner,
+                path: o.path,
+                mutable: o.mutable,
+            };
+            own(&mut s.loans, self.budget).entry(key).or_insert(o.span);
+        }
+    }
+
+    fn held_by(&mut self, l: LocalId) -> Prov {
         let Some(s) = &self.state else {
             return Vec::new();
         };
+        spend(self.budget, s.loans.len());
         s.loans
             .iter()
-            .filter(|(k, _)| k.holder == Some(l))
+            .filter(|(k, _)| k.holder == Holder::Var(l))
             .map(|(k, span)| Origin {
                 owner: k.owner,
                 path: k.path.clone(),
@@ -693,22 +919,22 @@ impl<'a> Checker<'a> {
 
     /// La variable `l` pasa a mantener vivos los préstamos de `prov`.
     fn hold(&mut self, l: LocalId, prov: Prov) {
-        for o in prov {
+        // `r = &mut *r`: quien tenía prestado `*r` era el valor que se sobrescribe.
+        for o in prov.into_iter().filter(|o| o.owner != l) {
             self.check_lifetime(&o, self.local_depth[l]);
-            if let Some(s) = &mut self.state {
-                let key = LoanKey {
-                    holder: Some(l),
-                    temp: 0,
-                    owner: o.owner,
-                    path: o.path,
-                    mutable: o.mutable,
-                };
-                s.loans.entry(key).or_insert(o.span);
-            }
+            self.lend(Holder::Var(l), o);
         }
     }
 
     fn borrow(&mut self, mutable: bool, p: &'a Place, span: Span, extend: bool) -> Prov {
+        let prov = self.borrow_place(mutable, p, span, extend);
+        if !extend {
+            self.release(p);
+        }
+        prov
+    }
+
+    fn borrow_place(&mut self, mutable: bool, p: &'a Place, span: Span, extend: bool) -> Prov {
         let Some(local) = self.walk_place(p, extend) else {
             return Vec::new();
         };
@@ -737,8 +963,13 @@ impl<'a> Checker<'a> {
             ),
         };
         self.event(kind, local, span, text);
+        self.origins(local, path, mutable, span)
+    }
+
+    /// Préstamos que arrastra una referencia a `path`.
+    fn origins(&mut self, local: LocalId, path: Path, mutable: bool, span: Span) -> Prov {
         // A través de una referencia se heredan los préstamos que esta ya mantenía.
-        let through = path.contains(&Step::Deref);
+        let through = !direct(&path);
         let mut prov = if through {
             self.held_by(local)
         } else {
@@ -774,8 +1005,10 @@ impl<'a> Checker<'a> {
             format!("se modifica `{shown}`"),
         );
         if let Some(s) = &mut self.state {
-            s.moved
-                .retain(|(o, m), _| *o != local || !m.starts_with(&path));
+            let filled = |(o, m): &MoveKey| *o == local && m.starts_with(&path);
+            if s.moved.keys().any(filled) {
+                own(&mut s.moved, self.budget).retain(|k, _| !filled(k));
+            }
         }
     }
 
@@ -813,14 +1046,18 @@ impl<'a> Checker<'a> {
         (self.state.take(), prov)
     }
 
-    fn merge(into: &mut Option<State>, other: Option<State>) -> bool {
+    /// Une dos caminos que llegan al mismo punto. Devuelve si `other` aportaba algo.
+    fn merge(&mut self, into: &mut Option<State>, other: Option<State>) -> bool {
         match (into.as_mut(), other) {
             (_, None) => false,
             (None, other) => {
                 *into = other;
                 true
             }
-            (Some(a), Some(b)) => a.join(&b),
+            (Some(a), Some(b)) => {
+                let moved = absorb(&mut a.moved, &b.moved, self.budget);
+                absorb(&mut a.loans, &b.loans, self.budget) || moved
+            }
         }
     }
 
@@ -830,84 +1067,77 @@ impl<'a> Checker<'a> {
         let mut entry = self.state.clone();
         let mut exit: Option<State> = None;
         let mut prov = Vec::new();
+        let level = self.loops.len() as u32 + 1;
         // El estado solo crece, así que termina; el presupuesto acota el peor caso.
         while *self.budget > 0 {
             self.loops.push(LoopCx {
                 depth: self.depth,
+                live: self.live,
+                temps: self.temps,
                 ..Default::default()
             });
             self.state = entry.clone();
             let on_condition = body(self);
             let mut back = self.state.take();
             let cx = self.loops.pop().unwrap_or_default();
-            Self::merge(&mut back, cx.continues);
+            self.merge(&mut back, cx.continues);
             exit = on_condition;
-            Self::merge(&mut exit, cx.breaks);
+            self.merge(&mut exit, cx.breaks);
             prov = cx.prov;
-            if !Self::merge(&mut entry, back) {
+            if let Some(s) = &mut back {
+                relabel(&mut s.moved, 0, level, self.budget);
+            }
+            if !self.merge(&mut entry, back) {
                 break;
             }
+        }
+        if let Some(s) = &mut exit {
+            relabel(&mut s.moved, level, 0, self.budget);
         }
         self.state = exit;
         prov
     }
 
-    /// Sale del bucle o vuelve a su principio: los préstamos de los ámbitos interiores acaban.
+    /// Sale del bucle o vuelve a su principio: acaba lo que empezó dentro de él.
     fn jump(&mut self, is_break: bool, prov: Prov) {
-        let Some(mut s) = self.state.take() else {
+        if self.state.is_none() {
+            return;
+        }
+        let Some(mut l) = self.loops.pop() else {
             return;
         };
-        let Some(depth) = self.loops.last().map(|l| l.depth) else {
-            return;
-        };
-        for o in &prov {
-            self.check_lifetime(o, depth);
+        let prov = self.leave(prov, l.depth);
+        self.end_since(l.live, l.temps);
+        let state = self.state.take();
+        if is_break {
+            l.prov.extend(prov);
+            self.merge(&mut l.breaks, state);
+        } else {
+            self.merge(&mut l.continues, state);
         }
-        let deep = |l: LocalId| self.local_depth[l] > depth;
-        s.moved.retain(|(o, _), _| !deep(*o));
-        s.loans
-            .retain(|k, _| !deep(k.owner) && k.holder.is_some_and(|h| !deep(h)));
-        if let Some(l) = self.loops.last_mut() {
-            let slot = if is_break {
-                l.prov.extend(prov);
-                &mut l.breaks
-            } else {
-                &mut l.continues
-            };
-            Self::merge(slot, Some(s));
-        }
+        self.loops.push(l);
     }
 
     fn all(&mut self, args: &'a [TExpr]) {
         // Los préstamos de cada argumento siguen vivos mientras se evalúan los siguientes.
         let mark = self.temps;
         for a in args {
-            let prov = self.expr(a, false);
-            for o in prov {
+            for o in self.expr(a, false) {
                 self.temps += 1;
-                let key = LoanKey {
-                    holder: None,
-                    temp: self.temps,
-                    owner: o.owner,
-                    path: o.path,
-                    mutable: o.mutable,
-                };
-                if let Some(s) = &mut self.state {
-                    s.loans.insert(key, o.span);
-                }
+                self.lend(Holder::Call(self.temps), o);
             }
         }
-        if let Some(s) = &mut self.state {
-            s.loans.retain(|k, _| k.holder.is_some() || k.temp <= mark);
+        if self.temps > mark {
+            self.end_since(self.live, mark);
         }
     }
 
     /// Analiza una expresión. `extend`: es el valor directo de un `let`.
     fn expr(&mut self, e: &'a TExpr, extend: bool) -> Prov {
-        if *self.budget == 0 {
+        if *self.budget == 0 || self.diags.full() {
             return Vec::new();
         }
-        *self.budget -= 1;
+        spend(self.budget, NODE_COST);
         match &e.kind {
             TExprKind::Int(_) | TExprKind::Str(_) | TExprKind::Unit => {}
             TExprKind::Read(p) => return self.read(p),
@@ -928,8 +1158,9 @@ impl<'a> Checker<'a> {
                 self.expr(a, false);
                 let start = self.state.clone();
                 let (after, _) = self.branch(&start, |c| c.expr(b, false));
-                self.state = start;
-                Self::merge(&mut self.state, after);
+                let mut out = start;
+                self.merge(&mut out, after);
+                self.state = out;
             }
             TExprKind::Assign(p, v) => {
                 let prov = self.expr(v, false);
@@ -964,10 +1195,10 @@ impl<'a> Checker<'a> {
                     Some(f) => {
                         let (other, p) = self.branch(&start, |c| c.expr(f, false));
                         prov.extend(p);
-                        Self::merge(&mut out, other);
+                        self.merge(&mut out, other);
                     }
                     None => {
-                        Self::merge(&mut out, start);
+                        self.merge(&mut out, start);
                     }
                 }
                 self.state = out;
@@ -1022,114 +1253,151 @@ impl<'a> Checker<'a> {
     }
 
     fn match_arms(&mut self, s: &'a Scrutinee, arms: &'a [TArm]) -> Prov {
-        let mut place = None;
-        match s {
-            Scrutinee::Value(v) => {
-                self.expr(v, false);
-            }
-            Scrutinee::Place(p) => {
-                if let Some(l) = self.walk_place(p, false) {
-                    let path = self.steps(p);
-                    self.access(l, &path, p, Access::Read);
-                    place = Some((l, path, p));
+        let (place, borrow) = match s {
+            Scrutinee::Value(v) => match &v.kind {
+                TExprKind::Read(p) => (Some(p), None),
+                _ => {
+                    self.expr(v, false);
+                    (None, None)
                 }
+            },
+            Scrutinee::Place(p, borrow) => (Some(p), *borrow),
+        };
+        let mut path: Path = Rc::from([]);
+        let mut local = None;
+        if let Some(p) = place {
+            local = self.walk_place(p, false);
+            path = self.steps(p);
+            let how = match borrow {
+                None => Access::Read,
+                Some(false) => Access::Shared,
+                Some(true) => Access::Mut,
+            };
+            if let Some(l) = local {
+                self.access(l, &path, p, how);
             }
         }
-        // Cada brazo parte del estado en el que las guardas anteriores han fallado.
+        let subject = place.zip(local).map(|(place, local)| Subject {
+            local,
+            path: &path,
+            place,
+            mutable: borrow == Some(true),
+        });
+        // Cada brazo parte del estado en el que los anteriores no se han elegido.
         let mut start = self.state.take();
         let mut out: Option<State> = None;
         let mut prov = Vec::new();
         for a in arms {
-            let mut failed: Option<State> = None;
-            let guarded = a.guard.is_some();
-            let place = place.clone();
+            if let Some(g) = &a.guard {
+                // Si el patrón no encaja, la guarda ni se evalúa.
+                self.state = start.clone();
+                self.guard(g, &a.pats, subject);
+                let failed = self.state.take();
+                self.merge(&mut start, failed);
+            }
             let (end, p) = self.branch(&start, |c| {
                 c.scoped(|c| {
                     for pat in &a.pats {
-                        c.bind(pat, place.as_ref());
+                        c.bind(pat, subject, false);
                     }
-                    if let Some(g) = &a.guard {
-                        c.expr(g, false);
-                        failed = c.state.clone();
+                    if let Some(p) = place {
+                        c.release(p);
                     }
                     c.expr(&a.body, false)
                 })
             });
             prov.extend(p);
-            Self::merge(&mut out, end);
-            if guarded {
-                Self::merge(&mut start, failed);
-            }
+            self.merge(&mut out, end);
         }
         self.state = out;
         prov
     }
 
-    fn bind(&mut self, pat: &TPat, place: Option<&(LocalId, Path, &'a Place)>) {
+    /// Evalúa una guarda. Mientras tanto el valor examinado sigue prestado al `match` y de lo que
+    /// captura el patrón solo se puede leer: el movimiento llega después, si la guarda se cumple.
+    fn guard(&mut self, g: &'a TExpr, pats: &'a [TPat], subject: Option<Subject<'_>>) {
+        self.scoped(|c| {
+            let (bound, mark) = (c.guarded.len(), c.temps);
+            for pat in pats {
+                c.bind(pat, subject, true);
+            }
+            if let Some(s) = subject {
+                c.temps += 1;
+                let o = Origin {
+                    owner: s.local,
+                    path: s.path.clone(),
+                    mutable: s.mutable,
+                    span: s.place.span,
+                };
+                c.lend(Holder::Guard(c.temps), o);
+            }
+            c.expr(g, false);
+            c.end_since(c.live, mark);
+            c.guarded.truncate(bound);
+            Vec::new()
+        });
+    }
+
+    fn bind(&mut self, pat: &TPat, subject: Option<Subject<'_>>, in_guard: bool) {
         match pat {
             TPat::Variant(_, Some(inner)) => {
                 if let TPat::Bind(l) = **inner {
                     self.declare(l);
                     return;
                 }
-                self.bind(inner, place);
+                self.bind(inner, subject, in_guard);
             }
             TPat::Bind(l) => {
                 self.declare(*l);
                 let ty = &self.f.locals[*l].ty;
-                if let (Some((owner, path, p)), false) = (place, self.types.is_copy(ty)) {
-                    // Capturar un enum entero lo mueve.
-                    if path.iter().any(|s| !matches!(s, Step::Field(_))) {
-                        self.diags.push(
-                            Diagnostic::error("E0507", p.span, "no se puede mover fuera de aquí")
-                                .label("este brazo captura el valor completo")
-                                .hint("usa `_` en lugar de un nombre"),
-                        );
-                        return;
-                    }
-                    self.access(*owner, path, p, Access::Move);
-                    let shown = self.show(*owner, path);
-                    self.event(
-                        EventKind::Move,
-                        *owner,
-                        p.span,
-                        format!("`{shown}` se mueve al patrón"),
-                    );
-                    if let Some(s) = &mut self.state {
-                        s.moved.entry((*owner, path.clone())).or_insert(p.span);
-                    }
+                let (Some(s), false) = (subject, self.types.is_copy(ty)) else {
+                    return;
+                };
+                if in_guard {
+                    self.guarded.push(*l);
+                    return;
                 }
+                // Capturar un enum entero lo mueve.
+                if s.path.iter().any(|s| !matches!(s, Step::Field(_))) {
+                    self.diags.push(
+                        Diagnostic::error("E0507", s.place.span, "no se puede mover fuera de aquí")
+                            .label("este brazo captura el valor completo")
+                            .hint("usa `_` en lugar de un nombre"),
+                    );
+                    return;
+                }
+                self.access(s.local, s.path, s.place, Access::Move);
+                let shown = self.show(s.local, s.path);
+                self.event(
+                    EventKind::Move,
+                    s.local,
+                    s.place.span,
+                    format!("`{shown}` se mueve al patrón"),
+                );
+                self.mark_moved(s.local, s.path.clone(), s.place.span);
             }
             TPat::BindRef(l, mutable) => {
                 self.declare(*l);
-                if let Some((owner, path, p)) = place {
-                    let how = if *mutable {
-                        Access::Mut
+                let Some(s) = subject else { return };
+                if in_guard {
+                    self.guarded.push(*l);
+                } else {
+                    let (how, kind) = if *mutable {
+                        (Access::Mut, EventKind::BorrowMut)
                     } else {
-                        Access::Shared
+                        (Access::Shared, EventKind::BorrowShared)
                     };
-                    self.access(*owner, path, p, how);
-                    let kind = if *mutable {
-                        EventKind::BorrowMut
-                    } else {
-                        EventKind::BorrowShared
-                    };
-                    let shown = self.show(*owner, path);
+                    self.access(s.local, s.path, s.place, how);
+                    let shown = self.show(s.local, s.path);
                     self.event(
                         kind,
-                        *owner,
-                        p.span,
+                        s.local,
+                        s.place.span,
                         format!("el patrón presta el dato de `{shown}`"),
                     );
-                    let mut prov = self.held_by(*owner);
-                    prov.push(Origin {
-                        owner: *owner,
-                        path: path.clone(),
-                        mutable: *mutable,
-                        span: p.span,
-                    });
-                    self.hold(*l, prov);
                 }
+                let prov = self.origins(s.local, s.path.clone(), *mutable, s.place.span);
+                self.hold(*l, prov);
             }
             TPat::Wild | TPat::Range(..) | TPat::Variant(_, None) => {}
         }

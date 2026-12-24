@@ -250,7 +250,7 @@ impl FnCx<'_, '_> {
                     Scrutinee::Value(v) => {
                         self.expr_types(v);
                     }
-                    Scrutinee::Place(p) => self.place_types(p),
+                    Scrutinee::Place(p, _) => self.place_types(p),
                 }
                 for a in arms {
                     if let Some(g) = &mut a.guard {

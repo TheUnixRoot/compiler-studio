@@ -501,7 +501,7 @@ impl<'p> Interp<'p> {
     fn match_expr(&mut self, s: &'p Scrutinee, arms: &'p [TArm]) -> R<Value> {
         let (ptr, value, ty) = match s {
             Scrutinee::Value(e) => (None, self.expr(e)?, &e.ty),
-            Scrutinee::Place(p) => {
+            Scrutinee::Place(p, _) => {
                 let ptr = self.locate(p)?;
                 let v = self.get(&ptr).cloned().unwrap_or(Value::Empty);
                 (Some(ptr), v, &p.ty)
