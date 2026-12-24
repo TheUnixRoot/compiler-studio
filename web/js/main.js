@@ -1,7 +1,7 @@
 // Estado de la aplicación y sincronización entre paneles.
 import * as api from "./api.js";
 import { Editor } from "./editor.js";
-import { showAsm, showIr, copyOutput } from "./listing.js";
+import { showAsm, showIr, copyHex, copyOutput } from "./listing.js";
 import { showAst } from "./ast.js";
 import { showRun, showIdle } from "./run.js";
 import { $, el, number, plural, rich, toast } from "./util.js";
@@ -9,7 +9,6 @@ import { $, el, number, plural, rich, toast } from "./util.js";
 const COLORS = 10;
 const DELAY = 350;
 const TABS = ["asm", "ir", "ast", "run"];
-const RV32_ONLY = new Set(["T0001", "T0003", "T0005", "T0006"]);
 
 let examples = [];
 let compiled = null;
@@ -58,11 +57,17 @@ async function compile() {
 
 /** Resultado del programa actual, o `null` si no se ha podido compilar. */
 const current = () => (fresh ? compiled : compile());
+const copier = (copy) => async () => {
+  const r = await current();
+  if (r) copy(r);
+};
 
 async function run() {
   if (running) return;
   const focused = document.activeElement?.getAttribute("role") === "tab";
   select("run");
+  // En pantallas estrechas los resultados están debajo del editor.
+  $("results").scrollIntoView({ block: "nearest" });
   if (focused) $("tab-run").focus();
   const mine = new AbortController();
   running = mine;
@@ -113,7 +118,7 @@ function show(r) {
   editor.link(r.ok ? new Map([...colors].filter(([l]) => alive.has(l))) : new Map(), gone);
   editor.mark(r.diagnostics);
   problems(r);
-  if (r.ok) showAsm(r, colors);
+  if (r.ok) showAsm(r, colors, copier(copyHex));
   else showEmpty("asm", "No hay ensamblador: revisa los diagnósticos.");
   if (r.ir_before_opt) showIr(r, colors);
   else showEmpty("ir", "No hay IR: el programa no ha superado el análisis.");
@@ -174,12 +179,24 @@ function problems(r) {
     el("span", { class: "code" }, `${d.severity === "error" ? "error" : "aviso"}[${d.code}]`), ": ", rich(d.message),
     snippet(d, source),
     d.hint && el("span", { class: "hint" }, rich(d.hint))));
-  // Con varios errores del destino basta un botón.
-  if (list.some((d) => RV32_ONLY.has(d.code)) && r.target !== "rv32im") {
+  // Los límites de los soft-cores (`T…`) dicen en la pista si sirve cambiar de destino. Basta un botón.
+  if (list.some((d) => d.code.startsWith("T") && d.hint?.includes("RV32IM")) && r.target !== "rv32im") {
     items.unshift(el("button", { class: "btn small fix", style: { "margin-top": "10px" }, onclick: () => { $("target").value = "rv32im"; changed(0); } }, "Cambiar a RV32IM"));
   }
   $("problems-list").replaceChildren(...items);
+  showCarets();
 }
+
+/** Desplaza cada fragmento hasta que se vea su `^^^`, con algo de lo que tiene a la izquierda. */
+function showCarets() {
+  for (const pre of document.querySelectorAll(".problem pre")) {
+    pre.scrollLeft = 0;
+    const [c, b] = [pre.querySelector(".caret").getBoundingClientRect(), pre.getBoundingClientRect()];
+    if (c.right > b.right) pre.scrollLeft = Math.min(c.right - b.right + 10, c.left - b.left - 80);
+  }
+}
+// Plegados no tienen medidas.
+$("problems").addEventListener("toggle", showCarets);
 
 /** Fragmento del fuente con `^^^`, como `rustc`. */
 function snippet(d, source) {
@@ -243,12 +260,18 @@ function select(tab) {
     $(`tab-${id}`).tabIndex = id === tab ? 0 : -1;
     $(`view-${id}`).hidden = id !== tab;
   }
+  // `scrollIntoView` movería también la página.
+  const strip = $("tabs");
+  const [t, s] = [$(`tab-${tab}`).getBoundingClientRect(), strip.getBoundingClientRect()];
+  strip.scrollLeft += Math.max(0, t.right - s.right) + Math.min(0, t.left - s.left);
 }
 TABS.forEach((id, i) => {
   $(`tab-${id}`).addEventListener("click", () => select(id));
   $(`tab-${id}`).addEventListener("keydown", (e) => {
     const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
     if (!step) return;
+    // Por defecto la flecha desplaza la tira y corta la pestaña.
+    e.preventDefault();
     const next = TABS[(i + step + TABS.length) % TABS.length];
     select(next);
     $(`tab-${next}`).focus();
@@ -257,10 +280,7 @@ TABS.forEach((id, i) => {
 
 $("compile").addEventListener("click", compile);
 $("run").addEventListener("click", run);
-$("copy").addEventListener("click", async () => {
-  const r = await current();
-  if (r) copyOutput(r);
-});
+$("copy").addEventListener("click", copier(copyOutput));
 $("target").addEventListener("change", () => changed(0));
 $("opt").addEventListener("change", () => changed(0));
 $("example").addEventListener("change", (e) => {

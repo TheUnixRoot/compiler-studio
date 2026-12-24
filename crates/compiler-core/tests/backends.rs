@@ -131,6 +131,16 @@ fn limites_de_los_soft_cores() {
         assert_eq!(error(grande, t).0, "T0002");
         let fuera = "fn main() {\n\n    mmio_write(0x4000_0000, 1);\n}";
         assert_eq!(error(fuera, t), ("T0003".into(), 3));
+        // Solo se aconseja RV32IM si la dirección existe allí.
+        for (addr, sirve) in [
+            ("0x4000_0000", true),
+            ("0x7", false),
+            ("0x5000_0000", false),
+        ] {
+            let c = compile(&format!("fn main() {{ mmio_write({addr}, 1); }}"), t, 2);
+            let hint = c.diagnostics[0].hint.as_deref().unwrap_or_default();
+            assert_eq!(hint.contains("RV32IM"), sirve, "{addr}: {hint}");
+        }
         // Cada llamada integra cuatro copias de la siguiente.
         let mut bomba = String::from("fn f0(x: i32) -> i32 { x ^ 3 }\n");
         for i in 1..12 {

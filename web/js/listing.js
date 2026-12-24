@@ -19,7 +19,7 @@ const split = (text) => text.replace(/\n$/, "").split("\n");
 
 let asmMode = "asm";
 
-export function showAsm(r, colors) {
+export function showAsm(r, colors, onCopyHex) {
   const s = r.stats;
   const words = r.bram_hex ? split(r.bram_hex) : null;
   const saved = s.baseline_instructions - s.instructions;
@@ -49,7 +49,7 @@ export function showAsm(r, colors) {
       el("span", { title: s.register_names.join(", ") }, "Registros ", el("b", {}, String(s.registers))),
       words && el("span", { class: "spacer" }),
       words && segmented("Vista", [["asm", "Ensamblador"], ["hex", "Volcado hex"]], asmMode, (m) => { asmMode = m; paint(); }),
-      words && el("button", { class: "btn small", onclick: () => copy(r.bram_hex, `${words.length} palabras copiadas, una por línea, para cargar en imem`) }, "Copiar hex")),
+      words && el("button", { class: "btn small", onclick: onCopyHex }, "Copiar hex")),
     body);
 }
 
@@ -89,6 +89,11 @@ export function showIr(r, colors) {
         }, `${p.name} `, el("b", {}, `×${number(p.changes)}`)))
       : el("span", { class: "muted" }, r.opt_level === 0 ? "Con -O0 no se optimiza" : "No había nada que optimizar")),
     panes);
+}
+
+export function copyHex(r) {
+  if (!r.bram_hex) return toast(r.ok ? "Este destino no tiene volcado hex" : "No hay nada que copiar: corrige antes los errores");
+  copy(r.bram_hex, `${split(r.bram_hex).length} palabras copiadas, una por línea, para cargar en imem`);
 }
 
 export function copyOutput(r) {
