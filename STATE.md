@@ -7,8 +7,8 @@
 | Hito | Estado |
 |------|--------|
 | H0 Workspace | hecho |
-| H1 Frontend + oráculo | en curso |
-| H2 IR + optimizador | pendiente |
+| H1 Frontend + oráculo | hecho |
+| H2 IR + optimizador | en curso |
 | H3 Backends + VMs + invariante de oro | pendiente |
 | H4 Servidor + API + CLI | pendiente |
 | H5 Web | pendiente |
@@ -19,6 +19,8 @@
 
 - **Destinos reales consultados** (repos públicos del mismo autor): `risc-v` (= `rv32-studio`) y
   `fpga-studio`. Codificaciones, mapa MMIO, `ecall` y límites salen de su código, no de memoria.
+  Commits de referencia: `fpga-studio@321d733` (v2 final) y `risc-v@c212762`. El contrato de los
+  *soft-cores* está en `examples_hdl/05_mini_mips32.v`, `06_mini_arm32.v` y `src/softcore_asm/`.
 - **Aritmética**: `+ - *` y negación envuelven módulo 2^32 (como Rust en `--release`); los
   desplazamientos usan los 5 bits bajos; `i32::MIN / -1 = i32::MIN` y su resto 0 (como `RV32M`).
 - **Errores de ejecución** (índice fuera de rango, división por cero): los tres backends emiten la

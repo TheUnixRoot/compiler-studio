@@ -1,0 +1,1882 @@
+//! Comprobación de tipos de expresiones, con inferencia de literales enteros.
+
+use super::patterns::Coverage;
+use super::{closest, Sema};
+use crate::ast::{self, BinOp, Expr, ExprKind, PatKind, Stmt, UnOp};
+use crate::diag::Diagnostic;
+use crate::lexer::IntSuffix;
+use crate::span::Span;
+use crate::tast::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Bucle abierto durante la comprobación.
+struct LoopCx {
+    /// Tipo de los `break` de un `loop`; `None` en `while` y `for`.
+    result: Option<Ty>,
+    has_break: bool,
+}
+
+pub(super) struct FnCx<'s, 'a> {
+    pub s: &'s mut Sema<'a>,
+    pub locals: Vec<LocalInfo>,
+    /// Variables visibles, de la más antigua a la más reciente.
+    names: HashMap<Arc<str>, Vec<LocalId>>,
+    scopes: Vec<Vec<Arc<str>>>,
+    pub used: Vec<bool>,
+    ret: Ty,
+    ret_span: Span,
+    loops: Vec<LoopCx>,
+    /// `Some(t)`: la variable de tipo entera equivale a `t`.
+    pub ints: Vec<Option<Ty>>,
+    /// Dentro de una `const`: no hay variables ni función.
+    in_const: bool,
+}
+
+pub(super) fn check_fn(s: &mut Sema, id: FnId, f: &ast::FnDecl) -> TFn {
+    let (param_tys, ret) = (s.sigs[id].params.clone(), s.sigs[id].ret.clone());
+    let ret_span = f.ret.as_ref().map_or(f.name.span, |t| t.span);
+    let mut cx = FnCx::new(s, ret.clone(), ret_span, false);
+    cx.scopes.push(Vec::new());
+    let mut params: Vec<LocalId> = Vec::new();
+    for (p, ty) in f.params.iter().zip(param_tys) {
+        if let Some(prev) = params.iter().find(|&&l| cx.locals[l].name == p.name.name) {
+            let first = cx.locals[*prev].span;
+            cx.s.diags.push(
+                Diagnostic::error(
+                    "E0415",
+                    p.name.span,
+                    format!("el parámetro `{}` está repetido", p.name.name),
+                )
+                .label("ya hay otro con este nombre")
+                .also(first, "primer uso"),
+            );
+        }
+        let l = cx.declare(&p.name, ty, p.mutable);
+        cx.locals[l].param = true;
+        params.push(l);
+    }
+    let body = cx.block(&f.body, Some(&ret));
+    let body = cx.finish_body(body, &f.body);
+    let mut tf = TFn {
+        name: f.name.name.clone(),
+        params,
+        ret,
+        locals: Vec::new(),
+        body,
+        span: f.name.span,
+    };
+    cx.finish(&mut tf);
+    tf
+}
+
+/// Comprueba y evalúa una expresión constante.
+pub(super) fn const_expr(
+    s: &mut Sema,
+    e: &Expr,
+    expected: Option<&Ty>,
+) -> Result<(Ty, ConstVal), ()> {
+    let mut cx = FnCx::new(s, Ty::Error, e.span, true);
+    cx.scopes.push(Vec::new());
+    let mut t = cx.expr(e, expected);
+    if let Some(ty) = expected {
+        t = cx.coerce(t, ty, "la constante");
+    }
+    let ok = cx.finish_const(&mut t);
+    if !ok || t.ty == Ty::Error {
+        return Err(());
+    }
+    let v = s.const_eval(&t)?;
+    Ok((t.ty, v))
+}
+
+fn unit(span: Span) -> TExpr {
+    TExpr {
+        kind: TExprKind::Unit,
+        ty: Ty::Unit,
+        span,
+    }
+}
+
+fn error(span: Span) -> TExpr {
+    TExpr {
+        kind: TExprKind::Unit,
+        ty: Ty::Error,
+        span,
+    }
+}
+
+impl<'s, 'a> FnCx<'s, 'a> {
+    fn new(s: &'s mut Sema<'a>, ret: Ty, ret_span: Span, in_const: bool) -> Self {
+        FnCx {
+            s,
+            locals: Vec::new(),
+            names: HashMap::new(),
+            scopes: Vec::new(),
+            used: Vec::new(),
+            ret,
+            ret_span,
+            loops: Vec::new(),
+            ints: Vec::new(),
+            in_const,
+        }
+    }
+
+    // --- Variables y ámbitos -------------------------------------------------
+
+    fn declare(&mut self, name: &ast::Ident, ty: Ty, mutable: bool) -> LocalId {
+        let id = self.locals.len();
+        self.locals.push(LocalInfo {
+            name: name.name.clone(),
+            ty,
+            mutable,
+            param: false,
+            addr_taken: false,
+            span: name.span,
+        });
+        self.used.push(false);
+        self.names.entry(name.name.clone()).or_default().push(id);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(name.name.clone());
+        }
+        id
+    }
+
+    fn hidden(&mut self, ty: Ty, span: Span) -> LocalId {
+        self.locals.push(LocalInfo {
+            name: "".into(),
+            ty,
+            mutable: true,
+            param: false,
+            addr_taken: true,
+            span,
+        });
+        self.used.push(true);
+        self.locals.len() - 1
+    }
+
+    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.scopes.push(Vec::new());
+        let r = f(self);
+        for name in self.scopes.pop().unwrap_or_default() {
+            if let Some(v) = self.names.get_mut(&name) {
+                v.pop();
+            }
+        }
+        r
+    }
+
+    fn lookup(&self, name: &str) -> Option<LocalId> {
+        self.names.get(name)?.last().copied()
+    }
+
+    // --- Unificación ---------------------------------------------------------
+
+    /// Tipo tras seguir las variables enteras ya decididas (solo en el nivel exterior).
+    pub fn shallow(&self, t: &Ty) -> Ty {
+        let mut t = t.clone();
+        while let Ty::IntVar(v) = t {
+            match self.ints.get(v).and_then(|b| b.clone()) {
+                Some(next) => t = next,
+                None => break,
+            }
+        }
+        t
+    }
+
+    pub fn deep(&self, t: &Ty) -> Ty {
+        match self.shallow(t) {
+            Ty::Array(e, n) => Ty::Array(Arc::new(self.deep(&e)), n),
+            Ty::Ref(m, e) => Ty::Ref(m, Arc::new(self.deep(&e))),
+            other => other,
+        }
+    }
+
+    pub fn show(&self, t: &Ty) -> String {
+        self.s.types.show(&self.deep(t)).to_string()
+    }
+
+    fn int_var(&mut self) -> Ty {
+        self.ints.push(None);
+        Ty::IntVar(self.ints.len() - 1)
+    }
+
+    /// Hace iguales dos tipos si es posible.
+    fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
+        let (a, b) = (self.shallow(a), self.shallow(b));
+        match (&a, &b) {
+            _ if a == b => true,
+            (Ty::Error, _) | (_, Ty::Error) => true,
+            (Ty::IntVar(v), t) | (t, Ty::IntVar(v)) if t.is_int() => {
+                self.ints[*v] = Some(t.clone());
+                true
+            }
+            (Ty::Array(x, n), Ty::Array(y, m)) => n == m && self.unify(x, y),
+            (Ty::Ref(m, x), Ty::Ref(n, y)) => m == n && self.unify(x, y),
+            _ => false,
+        }
+    }
+
+    fn mismatch(&mut self, span: Span, expected: &Ty, found: &Ty, what: &str) {
+        let (e, f) = (self.show(expected), self.show(found));
+        let mut d = Diagnostic::error("E0308", span, format!("tipos incompatibles en {what}"))
+            .label(format!("se esperaba `{e}` y se encontró `{f}`"));
+        let (x, y) = (self.shallow(expected), self.shallow(found));
+        d = match (&x, &y) {
+            (a, b) if a.is_int() && (b.is_int() || *b == Ty::Bool) => {
+                d.hint(format!("convierte de forma explícita: `… as {e}`"))
+            }
+            (Ty::Bool, b) if b.is_int() => d.hint("compara con cero: `… != 0`"),
+            (Ty::Ref(m, inner), b) if **inner == *b => d.hint(format!(
+                "pasa una referencia: `&{}…`",
+                if *m { "mut " } else { "" }
+            )),
+            (a, Ty::Ref(_, inner)) if *a == **inner => d.hint("sigue la referencia con `*`"),
+            (Ty::Ref(true, _), Ty::Ref(false, _)) => {
+                d.hint("hace falta un préstamo mutable: `&mut …`")
+            }
+            _ => d,
+        };
+        self.s.diags.push(d);
+    }
+
+    /// Ajusta `e` al tipo esperado o informa del error.
+    fn coerce(&mut self, e: TExpr, want: &Ty, what: &str) -> TExpr {
+        let (have, want) = (self.shallow(&e.ty), self.shallow(want));
+        if have == Ty::Never || have == Ty::Error || want == Ty::Error {
+            return e;
+        }
+        if let (Ty::Ref(wm, wt), Ty::Ref(true, ht)) = (&want, &have) {
+            if self.unify(wt, ht) {
+                return self.reborrow(e, *wm);
+            }
+        }
+        if self.unify(&have, &want) {
+            return e;
+        }
+        self.mismatch(e.span, &want, &have, what);
+        error(e.span)
+    }
+
+    /// Un `&mut T` guardado en una variable se vuelve a prestar en lugar de moverse.
+    fn reborrow(&mut self, e: TExpr, mutable: bool) -> TExpr {
+        let span = e.span;
+        let Ty::Ref(_, inner) = self.shallow(&e.ty) else {
+            return e;
+        };
+        let ty = Ty::Ref(mutable, inner.clone());
+        match e.kind {
+            TExprKind::Read(mut p) => {
+                p.proj.push(Proj {
+                    kind: ProjKind::Deref(true),
+                    ty: (*inner).clone(),
+                });
+                p.ty = (*inner).clone();
+                TExpr {
+                    kind: TExprKind::Ref(mutable, p),
+                    ty,
+                    span,
+                }
+            }
+            kind => TExpr { kind, ty, span },
+        }
+    }
+
+    fn check(&mut self, e: &Expr, want: &Ty, what: &str) -> TExpr {
+        let t = self.expr(e, Some(want));
+        self.coerce(t, want, what)
+    }
+
+    // --- Bloques y sentencias ------------------------------------------------
+
+    fn block(&mut self, b: &ast::Block, expected: Option<&Ty>) -> TBlock {
+        self.scoped(|cx| {
+            let mut stmts = Vec::new();
+            let mut diverges = false;
+            for s in &b.stmts {
+                let t = cx.stmt(s);
+                if let Some(t) = t {
+                    let (TStmt::Let(_, e) | TStmt::Expr(e)) = &t;
+                    diverges |= cx.shallow(&e.ty) == Ty::Never;
+                    stmts.push(t);
+                }
+            }
+            let tail = b.tail.as_ref().map(|e| Box::new(cx.expr(e, expected)));
+            let ty = match &tail {
+                _ if diverges => Ty::Never,
+                Some(e) => e.ty.clone(),
+                None => Ty::Unit,
+            };
+            TBlock {
+                stmts,
+                tail,
+                ty,
+                span: b.span,
+            }
+        })
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> Option<TStmt> {
+        match s {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                init,
+            } => {
+                let want = ty.as_ref().map(|t| self.s.resolve_ty(t, true));
+                let mut e = self.expr(init, want.as_ref());
+                if let Some(w) = &want {
+                    e = self.coerce(e, w, &format!("`{}`", name.name));
+                }
+                if &*name.name == "_" {
+                    // `let _ = x` no mueve `x`.
+                    let place = matches!(e.kind, TExprKind::Read(_));
+                    return (!place).then_some(TStmt::Expr(e));
+                }
+                let t = want.unwrap_or_else(|| e.ty.clone());
+                let shown = self.shallow(&t);
+                if shown == Ty::Unit {
+                    self.s.diags.push(
+                        Diagnostic::error(
+                            "S0005",
+                            name.span,
+                            format!("la variable `{}` sería de tipo `()`", name.name),
+                        )
+                        .label("no guardaría ningún valor")
+                        .hint("¿sobra un `;` al final del bloque?"),
+                    );
+                }
+                let t = if shown == Ty::Never { Ty::Error } else { t };
+                let id = self.declare(name, t, *mutable);
+                Some(TStmt::Let(id, e))
+            }
+            Stmt::Expr(e, semi) => {
+                let want = if *semi { None } else { Some(&Ty::Unit) };
+                let mut t = self.expr(e, want);
+                if !*semi {
+                    let ty = self.shallow(&t.ty);
+                    if !matches!(ty, Ty::Unit | Ty::Never | Ty::Error) {
+                        let shown = self.show(&ty);
+                        self.s.diags.push(
+                            Diagnostic::error("E0308", e.span, "este valor se pierde")
+                                .label(format!("se esperaba `()` y se encontró `{shown}`"))
+                                .hint("añade `;` para descartarlo o ponlo al final del bloque"),
+                        );
+                        t.ty = Ty::Error;
+                    }
+                }
+                // `x;` sobre un valor no `Copy` lo movería: se conserva tal cual.
+                Some(TStmt::Expr(t))
+            }
+        }
+    }
+
+    /// Ajusta el cuerpo de la función al tipo de retorno.
+    fn finish_body(&mut self, mut body: TBlock, src: &ast::Block) -> TBlock {
+        let ret = self.ret.clone();
+        if self.shallow(&body.ty) == Ty::Never {
+            return body;
+        }
+        if let Some(tail) = body.tail.take() {
+            let t = self.coerce(*tail, &ret, "el valor de retorno");
+            body.ty = t.ty.clone();
+            body.tail = Some(Box::new(t));
+            return body;
+        }
+        if !matches!(ret, Ty::Unit | Ty::Error) {
+            let shown = self.show(&ret);
+            let mut d = Diagnostic::error("E0308", self.ret_span, "la función no devuelve nada")
+                .label(format!("se esperaba que devolviera `{shown}`"));
+            if let Some(Stmt::Expr(e, true)) = src.stmts.last() {
+                d = d
+                    .also(e.span, "el valor de esta expresión se descarta")
+                    .hint("quita el `;` final para devolverla");
+            } else {
+                d = d.hint("añade una expresión al final o un `return`");
+            }
+            self.s.diags.push(d);
+        }
+        body
+    }
+
+    // --- Expresiones ---------------------------------------------------------
+
+    pub(super) fn expr(&mut self, e: &Expr, expected: Option<&Ty>) -> TExpr {
+        let span = e.span;
+        let mk = |kind, ty| TExpr { kind, ty, span };
+        if self.s.diags.full() {
+            return error(span);
+        }
+        match &e.kind {
+            ExprKind::Int(v, suffix) => {
+                let ty = match suffix {
+                    Some(IntSuffix::I32) => Ty::I32,
+                    Some(IntSuffix::U32) => Ty::U32,
+                    None => match expected.map(|t| self.shallow(t)) {
+                        Some(t) if t.is_int() => t,
+                        _ => self.int_var(),
+                    },
+                };
+                mk(TExprKind::Int(*v), ty)
+            }
+            ExprKind::Bool(b) => mk(TExprKind::Int(*b as u32), Ty::Bool),
+            ExprKind::Unit => unit(span),
+            ExprKind::Str(s) => mk(TExprKind::Str(s.clone()), Ty::Str),
+            ExprKind::Char(_) => {
+                self.s.diags.push(
+                    Diagnostic::error("S0006", span, "no existe el tipo `char`")
+                        .label("un carácter solo se puede convertir a número")
+                        .hint("escribe `'A' as u32`"),
+                );
+                error(span)
+            }
+            ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::Field(..) | ExprKind::Deref(_) => {
+                match self.place(e, false) {
+                    Some(p) => {
+                        let ty = p.ty.clone();
+                        mk(TExprKind::Read(p), ty)
+                    }
+                    None => error(span),
+                }
+            }
+            ExprKind::Variant(en, v, args) => self.variant(span, en, v, args.as_deref()),
+            ExprKind::Unary(op, a) => self.unary(span, *op, a, expected),
+            ExprKind::Binary(op, a, b) => self.binary(span, *op, a, b, expected),
+            ExprKind::AndAnd(a, b) | ExprKind::OrOr(a, b) => {
+                let x = Box::new(self.check(a, &Ty::Bool, "un operando lógico"));
+                let y = Box::new(self.check(b, &Ty::Bool, "un operando lógico"));
+                if let ExprKind::AndAnd(..) = e.kind {
+                    mk(TExprKind::And(x, y), Ty::Bool)
+                } else {
+                    mk(TExprKind::Or(x, y), Ty::Bool)
+                }
+            }
+            ExprKind::Assign(lhs, rhs) => {
+                let Some(p) = self.target(lhs) else {
+                    self.expr(rhs, None);
+                    return error(span);
+                };
+                let want = p.ty.clone();
+                let v = self.check(rhs, &want, "la asignación");
+                mk(TExprKind::Assign(p, Box::new(v)), Ty::Unit)
+            }
+            ExprKind::AssignOp(op, lhs, rhs) => {
+                let Some(mut p) = self.target(lhs) else {
+                    self.expr(rhs, None);
+                    return error(span);
+                };
+                // `r += 1` con `r: &mut i32` es un error habitual: se explica aparte.
+                if let Ty::Ref(..) = self.shallow(&p.ty) {
+                    let shown = self.show(&p.ty);
+                    self.s.diags.push(
+                        Diagnostic::error(
+                            "E0368",
+                            lhs.span,
+                            format!("no se puede aplicar `{}=` a `{shown}`", op.symbol()),
+                        )
+                        .label("es una referencia")
+                        .hint("modifica el valor apuntado con `*`"),
+                    );
+                    self.expr(rhs, None);
+                    return error(span);
+                }
+                let ty = p.ty.clone();
+                let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+                let v = self.expr(rhs, (!shift).then_some(&ty));
+                let v = self.scalar(v);
+                if !self.operands(span, *op, &ty, &v) {
+                    return error(span);
+                }
+                p.ty = ty;
+                mk(TExprKind::AssignOp(*op, p, Box::new(v)), Ty::Unit)
+            }
+            ExprKind::Cast(a, ty) => self.cast(span, a, ty),
+            ExprKind::Call(name, args) => self.call(span, name, args),
+            ExprKind::Len(a) => {
+                let Some(mut p) = self.place(a, false) else {
+                    return error(span);
+                };
+                self.auto_deref(&mut p);
+                match (self.shallow(&p.ty), &p.root) {
+                    (Ty::Error, _) => error(span),
+                    (Ty::Array(_, n), Root::Local(_) | Root::Const(_)) => {
+                        let ty = match expected.map(|t| self.shallow(t)) {
+                            Some(t) if t.is_int() => t,
+                            _ => self.int_var(),
+                        };
+                        mk(TExprKind::Len(p, n), ty)
+                    }
+                    (t, _) => {
+                        let shown = self.show(&t);
+                        self.s.diags.push(
+                            Diagnostic::error("E0599", span, "`.len()` solo existe en arrays")
+                                .label(format!("esto es `{shown}`"))
+                                .hint("guarda antes el array en una variable"),
+                        );
+                        error(span)
+                    }
+                }
+            }
+            ExprKind::Array(items) => self.array(span, items, expected),
+            ExprKind::Repeat(v, n) => {
+                let want = self.elem_hint(expected);
+                let v = self.expr(v, want.as_ref());
+                let v = match &want {
+                    Some(w) => self.coerce(v, w, "un elemento del array"),
+                    None => v,
+                };
+                let Some(n) = self.s.array_len(n) else {
+                    return error(span);
+                };
+                let ty = self.shallow(&v.ty);
+                if !self.storable(&ty, span) {
+                    return error(span);
+                }
+                if n > 1 && !self.s.types.is_copy(&ty) && !self.is_const_value(&v) {
+                    let shown = self.show(&ty);
+                    self.s.diags.push(
+                        Diagnostic::error("E0277", v.span, "`[valor; N]` necesita un valor `Copy`")
+                            .label(format!("`{shown}` se mueve y no se puede repetir"))
+                            .hint("repite un literal o una constante, o escribe cada elemento"),
+                    );
+                    return error(span);
+                }
+                if !self.fits(&ty, n, span) {
+                    return error(span);
+                }
+                let ty = Ty::Array(Arc::new(v.ty.clone()), n);
+                mk(TExprKind::Repeat(Box::new(v), n), ty)
+            }
+            ExprKind::StructLit(name, fields) => self.struct_lit(span, name, fields),
+            ExprKind::Ref(mutable, inner) => self.reference(span, *mutable, inner, expected),
+            ExprKind::If(c, t, f) => self.if_expr(span, c, t, f.as_deref(), expected),
+            ExprKind::While(c, b) => {
+                let c = self.check(c, &Ty::Bool, "la condición del `while`");
+                let b = self.loop_body(b, None);
+                mk(TExprKind::While(Box::new(c), b.0), Ty::Unit)
+            }
+            ExprKind::Loop(b) => {
+                let result = expected.cloned().unwrap_or(Ty::Never);
+                let (b, cx) = self.loop_body(b, Some(result));
+                let ty = match cx {
+                    Some(l) if l.has_break => l.result.unwrap_or(Ty::Unit),
+                    _ => Ty::Never,
+                };
+                mk(TExprKind::Loop(b), ty)
+            }
+            ExprKind::For {
+                var,
+                lo,
+                hi,
+                inclusive,
+                body,
+            } => self.for_expr(span, var, lo, hi, *inclusive, body),
+            ExprKind::Match(s, arms) => self.match_expr(span, s, arms, expected),
+            ExprKind::Block(b) => {
+                let b = self.block(b, expected);
+                let ty = b.ty.clone();
+                mk(TExprKind::Block(b), ty)
+            }
+            ExprKind::Break(v) => self.break_expr(span, v.as_deref()),
+            ExprKind::Continue => {
+                if self.loops.is_empty() {
+                    self.outside_loop(span, "continue");
+                    return error(span);
+                }
+                mk(TExprKind::Continue, Ty::Never)
+            }
+            ExprKind::Return(v) => {
+                if self.in_const {
+                    self.s.diags.push(Diagnostic::error(
+                        "E0572",
+                        span,
+                        "`return` fuera de una función",
+                    ));
+                    return error(span);
+                }
+                let ret = self.ret.clone();
+                let v = match v {
+                    Some(v) => Some(Box::new(self.check(v, &ret, "el valor de retorno"))),
+                    None => {
+                        if !matches!(ret, Ty::Unit | Ty::Error) {
+                            self.mismatch(span, &ret, &Ty::Unit, "el `return`");
+                        }
+                        None
+                    }
+                };
+                mk(TExprKind::Return(v), Ty::Never)
+            }
+        }
+    }
+
+    fn outside_loop(&mut self, span: Span, kw: &str) {
+        self.s.diags.push(
+            Diagnostic::error("E0268", span, format!("`{kw}` fuera de un bucle"))
+                .label("no hay ningún bucle que lo contenga"),
+        );
+    }
+
+    fn break_expr(&mut self, span: Span, v: Option<&Expr>) -> TExpr {
+        let Some(l) = self.loops.last_mut() else {
+            self.outside_loop(span, "break");
+            return error(span);
+        };
+        let first = !std::mem::replace(&mut l.has_break, true);
+        let declared = l.result.clone();
+        let mk = |v| TExpr {
+            kind: TExprKind::Break(v),
+            ty: Ty::Never,
+            span,
+        };
+        let Some(want) = declared else {
+            if let Some(v) = v {
+                self.s.diags.push(
+                    Diagnostic::error("E0571", v.span, "`break` con valor fuera de un `loop`")
+                        .label("`while` y `for` no producen ningún valor")
+                        .hint("usa `loop { … }` o una variable `let mut`"),
+                );
+            }
+            return mk(None);
+        };
+        let guess = (want != Ty::Never).then_some(want.clone());
+        let found = match v {
+            Some(v) => self.expr(v, guess.as_ref()),
+            None => unit(span),
+        };
+        // El primer `break` fija el tipo si el contexto no lo ha hecho.
+        let want = if first && v.is_none() {
+            Ty::Unit
+        } else if want == Ty::Never {
+            found.ty.clone()
+        } else {
+            want
+        };
+        if let Some(l) = self.loops.last_mut() {
+            l.result = Some(want.clone());
+        }
+        let found = self.coerce(found, &want, "el valor del `break`");
+        mk(v.is_some().then(|| Box::new(found)))
+    }
+
+    fn loop_body(&mut self, b: &ast::Block, result: Option<Ty>) -> (TBlock, Option<LoopCx>) {
+        self.loops.push(LoopCx {
+            result,
+            has_break: false,
+        });
+        let mut t = self.block(b, Some(&Ty::Unit));
+        self.unit_block(&mut t);
+        (t, self.loops.pop())
+    }
+
+    /// El bloque no debe producir ningún valor.
+    fn unit_block(&mut self, t: &mut TBlock) {
+        if let Some(tail) = t.tail.take() {
+            let tail = self.coerce(*tail, &Ty::Unit, "el cuerpo del bloque");
+            t.tail = Some(Box::new(tail));
+            if self.shallow(&t.ty) != Ty::Never {
+                t.ty = Ty::Unit;
+            }
+        }
+    }
+
+    // --- Lugares -------------------------------------------------------------
+
+    /// Lugar que designa `e`. Si `e` es un valor, se guarda en un temporal.
+    fn place(&mut self, e: &Expr, quiet_use: bool) -> Option<Place> {
+        match &e.kind {
+            ExprKind::Path(name) => self.path(name, e.span, quiet_use),
+            ExprKind::Deref(inner) => {
+                let mut p = self.place(inner, false)?;
+                match self.shallow(&p.ty) {
+                    Ty::Ref(m, t) => {
+                        p.proj.push(Proj {
+                            kind: ProjKind::Deref(m),
+                            ty: (*t).clone(),
+                        });
+                        p.ty = (*t).clone();
+                        p.span = e.span;
+                        Some(p)
+                    }
+                    Ty::Error => None,
+                    t => {
+                        let shown = self.show(&t);
+                        self.s.diags.push(
+                            Diagnostic::error(
+                                "E0614",
+                                e.span,
+                                format!("no se puede seguir con `*` un valor `{shown}`"),
+                            )
+                            .label("no es una referencia"),
+                        );
+                        None
+                    }
+                }
+            }
+            ExprKind::Field(inner, field) => {
+                let mut p = self.place(inner, false)?;
+                self.auto_deref(&mut p);
+                let ty = self.shallow(&p.ty);
+                if ty == Ty::Error {
+                    return None;
+                }
+                let Ty::Struct(id) = ty else {
+                    let shown = self.show(&ty);
+                    self.s.diags.push(
+                        Diagnostic::error(
+                            "E0610",
+                            field.span,
+                            format!("`{shown}` no tiene campos"),
+                        )
+                        .label("solo los `struct` tienen campos"),
+                    );
+                    return None;
+                };
+                let def = &self.s.types.structs[id];
+                let Some(i) = def.fields.iter().position(|(n, _)| *n == field.name) else {
+                    let near = closest(&field.name, def.fields.iter().map(|(n, _)| n));
+                    let names: Vec<&str> = def.fields.iter().map(|(n, _)| &**n).take(12).collect();
+                    let hint = match near {
+                        Some(n) => format!("¿querías decir `{n}`?"),
+                        None => format!("los campos son: {}", names.join(", ")),
+                    };
+                    let d = Diagnostic::error(
+                        "E0609",
+                        field.span,
+                        format!("`{}` no tiene el campo `{}`", def.name, field.name),
+                    )
+                    .label("campo desconocido")
+                    .hint(hint);
+                    self.s.diags.push(d);
+                    return None;
+                };
+                let ty = def.fields[i].1.clone();
+                p.proj.push(Proj {
+                    kind: ProjKind::Field(i),
+                    ty: ty.clone(),
+                });
+                p.ty = ty;
+                p.span = e.span;
+                Some(p)
+            }
+            ExprKind::Index(inner, idx) => {
+                let mut p = self.place(inner, false)?;
+                self.auto_deref(&mut p);
+                let i = self.expr(idx, None);
+                let i = self.scalar(i);
+                let ity = self.shallow(&i.ty);
+                if !ity.is_int() && !matches!(ity, Ty::Error | Ty::Never) {
+                    let shown = self.show(&ity);
+                    self.s.diags.push(
+                        Diagnostic::error("E0277", idx.span, "índice de tipo no válido")
+                            .label(format!("se esperaba `i32` o `u32` y se encontró `{shown}`")),
+                    );
+                    return None;
+                }
+                match self.shallow(&p.ty) {
+                    Ty::Array(t, n) => {
+                        p.proj.push(Proj {
+                            kind: ProjKind::Index(Box::new(i), n),
+                            ty: (*t).clone(),
+                        });
+                        p.ty = (*t).clone();
+                        p.span = e.span;
+                        Some(p)
+                    }
+                    Ty::Error => None,
+                    t => {
+                        let shown = self.show(&t);
+                        self.s.diags.push(
+                            Diagnostic::error(
+                                "E0608",
+                                inner.span,
+                                format!("no se puede indexar un valor `{shown}`"),
+                            )
+                            .label("no es un array"),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                let v = self.expr(e, None);
+                let ty = self.shallow(&v.ty);
+                if matches!(ty, Ty::Error | Ty::Never) {
+                    return None;
+                }
+                let l = self.hidden(v.ty.clone(), e.span);
+                Some(Place {
+                    ty: v.ty.clone(),
+                    root: Root::Temp(l, Box::new(v)),
+                    proj: Vec::new(),
+                    span: e.span,
+                })
+            }
+        }
+    }
+
+    fn path(&mut self, name: &Arc<str>, span: Span, quiet_use: bool) -> Option<Place> {
+        if let Some(l) = self.lookup(name) {
+            self.used[l] |= !quiet_use;
+            return Some(Place {
+                root: Root::Local(l),
+                proj: Vec::new(),
+                ty: self.locals[l].ty.clone(),
+                span,
+            });
+        }
+        if let Some(&id) = self.s.const_names.get(name) {
+            let ty = self.s.const_types[id].clone();
+            return Some(Place {
+                root: Root::Const(id),
+                proj: Vec::new(),
+                ty,
+                span,
+            });
+        }
+        let mut d = Diagnostic::error("E0425", span, format!("no existe `{name}` en este ámbito"))
+            .label("nombre desconocido");
+        if self.s.fn_names.contains_key(name) || is_intrinsic(name) {
+            d = d.hint(format!("es una función: llámala con `{name}(…)`"));
+        } else if self.in_const {
+            d = d.hint("una constante solo puede usar otras constantes");
+        } else {
+            let visible = self.names.iter().filter(|(_, v)| !v.is_empty());
+            let all = visible.map(|(n, _)| n).chain(self.s.const_names.keys());
+            if let Some(c) = closest(name, all) {
+                d = d.hint(format!("¿querías decir `{c}`?"));
+            }
+        }
+        self.s.diags.push(d);
+        None
+    }
+
+    /// Sigue las referencias, como hace Rust en `r.campo` y `r[i]`.
+    fn auto_deref(&mut self, p: &mut Place) {
+        if let Ty::Ref(m, t) = self.shallow(&p.ty) {
+            p.proj.push(Proj {
+                kind: ProjKind::Deref(m),
+                ty: (*t).clone(),
+            });
+            p.ty = (*t).clone();
+        }
+    }
+
+    /// Lado izquierdo de una asignación.
+    fn target(&mut self, e: &Expr) -> Option<Place> {
+        let p = self.place(e, true)?;
+        let bad = match &p.root {
+            Root::Temp(..) => "esto es un valor temporal, no una variable",
+            Root::Const(_) => "las constantes no se pueden modificar",
+            Root::Local(_) => return Some(p),
+        };
+        self.s.diags.push(
+            Diagnostic::error("E0070", e.span, "no se puede asignar a esta expresión").label(bad),
+        );
+        None
+    }
+
+    /// Lee a través de una referencia a escalar: `r + 1` con `r: &i32`.
+    fn scalar(&mut self, e: TExpr) -> TExpr {
+        let Ty::Ref(m, t) = self.shallow(&e.ty) else {
+            return e;
+        };
+        let span = e.span;
+        if !t.is_int() {
+            return e;
+        }
+        let ty = (*t).clone();
+        match e.kind {
+            TExprKind::Read(mut p) => {
+                p.proj.push(Proj {
+                    kind: ProjKind::Deref(m),
+                    ty: ty.clone(),
+                });
+                p.ty = ty.clone();
+                TExpr {
+                    kind: TExprKind::Read(p),
+                    ty,
+                    span,
+                }
+            }
+            kind => TExpr {
+                kind,
+                ty: e.ty,
+                span,
+            },
+        }
+    }
+
+    // --- Operadores ----------------------------------------------------------
+
+    fn unary(&mut self, span: Span, op: UnOp, a: &Expr, expected: Option<&Ty>) -> TExpr {
+        let v = self.expr(a, expected);
+        let v = self.scalar(v);
+        let ty = self.shallow(&v.ty);
+        let kind = match (op, &ty) {
+            (_, Ty::Error | Ty::Never) => return error(span),
+            // Con un `u32` esperado, `-1` es un error de Rust que se detecta al terminar.
+            (UnOp::Neg, Ty::I32 | Ty::U32 | Ty::IntVar(_)) => TUnOp::Neg,
+            (UnOp::Not, Ty::Bool) => TUnOp::BoolNot,
+            (UnOp::Not, t) if t.is_int() => TUnOp::BitNot,
+            _ => {
+                let shown = self.show(&ty);
+                let sym = if op == UnOp::Neg { "-" } else { "!" };
+                self.s.diags.push(
+                    Diagnostic::error(
+                        "E0600",
+                        span,
+                        format!("no se puede aplicar `{sym}` a un valor `{shown}`"),
+                    )
+                    .label("operador no válido para este tipo"),
+                );
+                return error(span);
+            }
+        };
+        TExpr {
+            ty: v.ty.clone(),
+            kind: TExprKind::Unary(kind, Box::new(v)),
+            span,
+        }
+    }
+
+    /// Comprueba que `a op b` tiene sentido, unificando los tipos.
+    fn operands(&mut self, span: Span, op: BinOp, a: &Ty, b: &TExpr) -> bool {
+        let (x, y) = (self.shallow(a), self.shallow(&b.ty));
+        if matches!(x, Ty::Error | Ty::Never) || matches!(y, Ty::Error | Ty::Never) {
+            return x != Ty::Error && y != Ty::Error;
+        }
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        let ok_type = |t: &Ty| match op {
+            BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Eq | BinOp::Ne => {
+                t.is_int() || *t == Ty::Bool
+            }
+            _ => t.is_int(),
+        };
+        if !ok_type(&x) || (shift && !y.is_int()) {
+            let (sx, sy) = (self.show(&x), self.show(&y));
+            let mut d = Diagnostic::error(
+                "E0369",
+                span,
+                format!("no se puede aplicar `{}` a `{sx}` y `{sy}`", op.symbol()),
+            )
+            .label("operación no definida para estos tipos");
+            if let Ty::Enum(_) = x {
+                d = d.hint("los enums se comparan con `match`");
+            } else if let Ty::Ref(..) = x {
+                d = d.hint("sigue la referencia con `*`");
+            } else if x.is_aggregate() {
+                d = d.hint("opera sobre cada campo o elemento");
+            }
+            self.s.diags.push(d);
+            return false;
+        }
+        if !shift && !self.unify(&x, &y) {
+            self.mismatch(b.span, &x, &y, &format!("el operador `{}`", op.symbol()));
+            return false;
+        }
+        true
+    }
+
+    fn binary(
+        &mut self,
+        span: Span,
+        op: BinOp,
+        a: &Expr,
+        b: &Expr,
+        expected: Option<&Ty>,
+    ) -> TExpr {
+        let cmp = op.is_comparison();
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        let hint = if cmp { None } else { expected };
+        let x = self.expr(a, hint);
+        let x = self.scalar(x);
+        let xt = x.ty.clone();
+        let y = self.expr(b, (!shift).then_some(&xt));
+        let y = self.scalar(y);
+        if !self.operands(span, op, &xt, &y) {
+            return error(span);
+        }
+        let ty = if cmp { Ty::Bool } else { xt };
+        TExpr {
+            kind: TExprKind::Binary(op, Box::new(x), Box::new(y)),
+            ty,
+            span,
+        }
+    }
+
+    fn cast(&mut self, span: Span, a: &Expr, ty: &ast::TypeExpr) -> TExpr {
+        let to = self.s.resolve_ty(ty, false);
+        if let ExprKind::Char(c) = a.kind {
+            if to == Ty::U32 {
+                return TExpr {
+                    kind: TExprKind::Int(c as u32),
+                    ty: Ty::U32,
+                    span,
+                };
+            }
+        }
+        // `3000000000 as u32`: el literal toma el tipo de destino.
+        let literal = matches!(a.kind, ExprKind::Int(_, None));
+        let v = self.expr(a, literal.then_some(&to));
+        let v = self.scalar(v);
+        let from = self.shallow(&v.ty);
+        if matches!(from, Ty::Error | Ty::Never) || to == Ty::Error {
+            return error(span);
+        }
+        let plain_enum = match &from {
+            Ty::Enum(id) => !self.s.types.enums[*id].has_payload(),
+            _ => false,
+        };
+        let ok = to.is_int() && (from.is_int() || from == Ty::Bool || plain_enum)
+            || to == Ty::Bool && from == Ty::Bool;
+        if !ok {
+            let (f, t) = (self.show(&from), self.show(&to));
+            let mut d = Diagnostic::error(
+                "E0605",
+                span,
+                format!("no se puede convertir `{f}` en `{t}`"),
+            )
+            .label("conversión no válida");
+            if to == Ty::Bool {
+                d = d.hint("compara con cero: `… != 0`");
+            } else if let Ty::Enum(_) = from {
+                d = d.hint("tiene variantes con datos: usa `match`");
+            }
+            self.s.diags.push(d);
+            return error(span);
+        }
+        TExpr {
+            kind: TExprKind::Cast(Box::new(v)),
+            ty: to,
+            span,
+        }
+    }
+
+    // --- Llamadas y valores compuestos ---------------------------------------
+
+    fn call(&mut self, span: Span, name: &ast::Ident, args: &[Expr]) -> TExpr {
+        let intrinsic = Intrinsic::ALL.iter().find(|i| i.name() == &*name.name);
+        let user = self.s.fn_names.get(&name.name).copied();
+        let (params, ret, decl) = match (intrinsic, user) {
+            _ if self.in_const => {
+                self.s.diags.push(
+                    Diagnostic::error("E0015", span, "no se pueden llamar funciones aquí")
+                        .label("una constante se calcula al compilar"),
+                );
+                return error(span);
+            }
+            (Some(i), _) => {
+                let (p, r) = i.signature();
+                (p.to_vec(), r, None)
+            }
+            (_, Some(id)) => {
+                self.s.used_fns[id] = true;
+                let sig = &self.s.sigs[id];
+                (sig.params.clone(), sig.ret.clone(), Some(sig.span))
+            }
+            _ => {
+                let mut d = Diagnostic::error(
+                    "E0425",
+                    name.span,
+                    format!("no existe la función `{}`", name.name),
+                )
+                .label("función desconocida");
+                let known: Vec<Arc<str>> = Intrinsic::ALL.iter().map(|i| i.name().into()).collect();
+                if let Some(c) = closest(&name.name, self.s.fn_names.keys().chain(&known)) {
+                    d = d.hint(format!("¿querías decir `{c}`?"));
+                }
+                self.s.diags.push(d);
+                for a in args {
+                    self.expr(a, None);
+                }
+                return error(span);
+            }
+        };
+        if params.len() != args.len() {
+            let mut d = Diagnostic::error(
+                "E0061",
+                span,
+                format!(
+                    "`{}` recibe {} argumento{} y se le pasan {}",
+                    name.name,
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+            )
+            .label("número de argumentos incorrecto");
+            if let Some(s) = decl {
+                d = d.also(s, "definida aquí");
+            }
+            self.s.diags.push(d);
+        }
+        let mut out = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            match params.get(i) {
+                Some(t) => {
+                    let what = format!("el argumento {} de `{}`", i + 1, name.name);
+                    out.push(self.check(a, t, &what));
+                }
+                None => {
+                    self.expr(a, None);
+                }
+            }
+        }
+        if params.len() != args.len() {
+            return error(span);
+        }
+        let kind = match (intrinsic, user) {
+            (Some(i), _) => TExprKind::Intrinsic(*i, out),
+            (_, Some(id)) => TExprKind::Call(id, out),
+            _ => return error(span),
+        };
+        TExpr {
+            kind,
+            ty: ret,
+            span,
+        }
+    }
+
+    fn elem_hint(&self, expected: Option<&Ty>) -> Option<Ty> {
+        match expected.map(|t| self.shallow(t)) {
+            Some(Ty::Array(t, _)) => Some((*t).clone()),
+            _ => None,
+        }
+    }
+
+    /// ¿Se puede guardar este tipo dentro de un array?
+    fn storable(&mut self, ty: &Ty, span: Span) -> bool {
+        match ty {
+            Ty::Error | Ty::Never => false,
+            Ty::Unit | Ty::Ref(..) => {
+                let shown = self.show(ty);
+                self.s.diags.push(
+                    Diagnostic::error("S0003", span, format!("no hay arrays de `{shown}`"))
+                        .label("elemento no admitido")
+                        .hint("las referencias solo se usan en parámetros y variables"),
+                );
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn fits(&mut self, elem: &Ty, n: u32, span: Span) -> bool {
+        let words = self.s.types.words(elem) as u64 * n as u64;
+        if words > MAX_TYPE_WORDS {
+            self.s.too_big(span, words);
+            return false;
+        }
+        true
+    }
+
+    /// Expresión que se puede repetir aunque no sea `Copy`: literales y constantes.
+    fn is_const_value(&self, e: &TExpr) -> bool {
+        match &e.kind {
+            TExprKind::Int(_) | TExprKind::Str(_) => true,
+            TExprKind::Read(p) => {
+                matches!(p.root, Root::Const(_))
+                    && !p.proj.iter().any(|p| matches!(p.kind, ProjKind::Index(..)))
+            }
+            TExprKind::Unary(_, a) | TExprKind::Cast(a) | TExprKind::Repeat(a, _) => {
+                self.is_const_value(a)
+            }
+            TExprKind::Array(v) => v.iter().all(|e| self.is_const_value(e)),
+            TExprKind::Struct(_, f) => f.iter().all(|(_, e)| self.is_const_value(e)),
+            TExprKind::Enum(_, _, p) => p.as_ref().is_none_or(|e| self.is_const_value(e)),
+            _ => false,
+        }
+    }
+
+    fn array(&mut self, span: Span, items: &[Expr], expected: Option<&Ty>) -> TExpr {
+        if items.is_empty() {
+            self.s.diags.push(
+                Diagnostic::error("S0004", span, "array vacío")
+                    .label("debe tener al menos un elemento"),
+            );
+            return error(span);
+        }
+        let mut want = self.elem_hint(expected);
+        let mut out: Vec<TExpr> = Vec::new();
+        let mut ok = true;
+        for e in items {
+            let v = match &want {
+                Some(w) => self.check(e, w, "un elemento del array"),
+                None => {
+                    let v = self.expr(e, None);
+                    want = Some(v.ty.clone());
+                    v
+                }
+            };
+            ok &= self.shallow(&v.ty) != Ty::Error;
+            out.push(v);
+        }
+        let elem = want.unwrap_or(Ty::Error);
+        let elem_ty = self.shallow(&elem);
+        if !ok || !self.storable(&elem_ty, span) || !self.fits(&elem_ty, items.len() as u32, span) {
+            return error(span);
+        }
+        TExpr {
+            ty: Ty::Array(Arc::new(elem), out.len() as u32),
+            kind: TExprKind::Array(out),
+            span,
+        }
+    }
+
+    fn struct_lit(
+        &mut self,
+        span: Span,
+        name: &ast::Ident,
+        fields: &[(ast::Ident, Expr)],
+    ) -> TExpr {
+        let Some(Ty::Struct(id)) = self.s.type_names.get(&name.name).cloned() else {
+            let mut d = Diagnostic::error(
+                "E0422",
+                name.span,
+                format!("no existe el struct `{}`", name.name),
+            )
+            .label("struct desconocido");
+            if let Some(c) = closest(&name.name, self.s.type_names.keys()) {
+                d = d.hint(format!("¿querías decir `{c}`?"));
+            }
+            self.s.diags.push(d);
+            for (_, e) in fields {
+                self.expr(e, None);
+            }
+            return error(span);
+        };
+        let defs = self.s.types.structs[id].fields.clone();
+        let mut seen: Vec<Option<Span>> = vec![None; defs.len()];
+        let mut out = Vec::new();
+        let mut ok = true;
+        for (f, e) in fields {
+            let Some(i) = defs.iter().position(|(n, _)| *n == f.name) else {
+                let near = closest(&f.name, defs.iter().map(|(n, _)| n));
+                let mut d = Diagnostic::error(
+                    "E0560",
+                    f.span,
+                    format!("`{}` no tiene el campo `{}`", name.name, f.name),
+                )
+                .label("campo desconocido");
+                if let Some(n) = near {
+                    d = d.hint(format!("¿querías decir `{n}`?"));
+                }
+                self.s.diags.push(d);
+                self.expr(e, None);
+                ok = false;
+                continue;
+            };
+            if let Some(first) = seen[i].replace(f.span) {
+                self.s.diags.push(
+                    Diagnostic::error(
+                        "E0062",
+                        f.span,
+                        format!("el campo `{}` se indica dos veces", f.name),
+                    )
+                    .label("repetido")
+                    .also(first, "primer valor"),
+                );
+                ok = false;
+            }
+            let v = self.check(e, &defs[i].1, &format!("el campo `{}`", f.name));
+            out.push((i, v));
+        }
+        let missing: Vec<String> = defs
+            .iter()
+            .zip(&seen)
+            .filter(|(_, s)| s.is_none())
+            .map(|((n, _), _)| format!("`{n}`"))
+            .collect();
+        if !missing.is_empty() {
+            self.s.diags.push(
+                Diagnostic::error(
+                    "E0063",
+                    span,
+                    format!("faltan campos de `{}`: {}", name.name, missing.join(", ")),
+                )
+                .label("hay que dar valor a todos los campos"),
+            );
+            ok = false;
+        }
+        if !ok {
+            return error(span);
+        }
+        TExpr {
+            kind: TExprKind::Struct(id, out),
+            ty: Ty::Struct(id),
+            span,
+        }
+    }
+
+    /// Busca `Enum::Variante`.
+    fn find_variant(&mut self, en: &ast::Ident, v: &ast::Ident) -> Option<(usize, usize)> {
+        let Some(Ty::Enum(id)) = self.s.type_names.get(&en.name).cloned() else {
+            let mut d =
+                Diagnostic::error("E0433", en.span, format!("no existe el enum `{}`", en.name))
+                    .label("enum desconocido");
+            if let "i32" | "u32" | "core" | "std" | "Some" | "None" = &*en.name {
+                d = d.hint("no hay biblioteca estándar en Mini-Rust");
+            } else if let Some(c) = closest(&en.name, self.s.type_names.keys()) {
+                d = d.hint(format!("¿querías decir `{c}`?"));
+            }
+            self.s.diags.push(d);
+            return None;
+        };
+        let def = &self.s.types.enums[id];
+        if let Some(i) = def.variants.iter().position(|(n, _)| *n == v.name) {
+            return Some((id, i));
+        }
+        let near = closest(&v.name, def.variants.iter().map(|(n, _)| n));
+        let mut d = Diagnostic::error(
+            "E0599",
+            v.span,
+            format!("`{}` no tiene la variante `{}`", en.name, v.name),
+        )
+        .label("variante desconocida")
+        .also(def.span, "enum definido aquí");
+        if let Some(n) = near {
+            d = d.hint(format!("¿querías decir `{}::{n}`?", en.name));
+        }
+        self.s.diags.push(d);
+        None
+    }
+
+    fn variant(
+        &mut self,
+        span: Span,
+        en: &ast::Ident,
+        v: &ast::Ident,
+        args: Option<&[Expr]>,
+    ) -> TExpr {
+        let Some((id, i)) = self.find_variant(en, v) else {
+            for a in args.unwrap_or(&[]) {
+                self.expr(a, None);
+            }
+            return error(span);
+        };
+        let payload = self.s.types.enums[id].variants[i].1.clone();
+        let value = match (&payload, args) {
+            (None, None) => None,
+            (Some(t), Some([a])) => Some(Box::new(self.check(
+                a,
+                t,
+                &format!("`{}::{}`", en.name, v.name),
+            ))),
+            _ => {
+                let msg = match payload {
+                    Some(t) => format!("lleva un dato `{}`", self.show(&t)),
+                    None => "no lleva datos".to_owned(),
+                };
+                self.s.diags.push(
+                    Diagnostic::error(
+                        "E0061",
+                        span,
+                        format!("uso incorrecto de `{}::{}`", en.name, v.name),
+                    )
+                    .label(msg),
+                );
+                return error(span);
+            }
+        };
+        TExpr {
+            kind: TExprKind::Enum(id, i, value),
+            ty: Ty::Enum(id),
+            span,
+        }
+    }
+
+    fn reference(
+        &mut self,
+        span: Span,
+        mutable: bool,
+        inner: &Expr,
+        expected: Option<&Ty>,
+    ) -> TExpr {
+        // El tipo esperado ayuda a tipar `&[1, 2, 3]` como `&[u32; 3]`.
+        let want = match expected.map(|t| self.shallow(t)) {
+            Some(Ty::Ref(_, t)) => Some((*t).clone()),
+            _ => None,
+        };
+        let is_place = matches!(
+            inner.kind,
+            ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::Field(..) | ExprKind::Deref(_)
+        );
+        let p = if is_place {
+            self.place(inner, false)
+        } else {
+            let v = self.expr(inner, want.as_ref());
+            match self.shallow(&v.ty) {
+                Ty::Error | Ty::Never => None,
+                _ => {
+                    let l = self.hidden(v.ty.clone(), inner.span);
+                    Some(Place {
+                        ty: v.ty.clone(),
+                        root: Root::Temp(l, Box::new(v)),
+                        proj: Vec::new(),
+                        span: inner.span,
+                    })
+                }
+            }
+        };
+        let Some(p) = p else { return error(span) };
+        let ty = self.shallow(&p.ty);
+        match ty {
+            Ty::Error => return error(span),
+            Ty::Ref(..) => {
+                self.s.diags.push(
+                    Diagnostic::error("S0003", span, "no hay referencias a referencias")
+                        .label("esto ya es una referencia")
+                        .hint("pásala directamente, sin `&`"),
+                );
+                return error(span);
+            }
+            Ty::Str | Ty::Unit => {
+                let shown = self.show(&ty);
+                self.s.diags.push(
+                    Diagnostic::error("S0003", span, format!("no se puede prestar un `{shown}`"))
+                        .label("pasa el valor directamente"),
+                );
+                return error(span);
+            }
+            _ => {}
+        }
+        if let (Root::Const(_), true) = (&p.root, mutable) {
+            self.s.diags.push(
+                Diagnostic::error(
+                    "E0764",
+                    span,
+                    "no se puede prestar una constante como `&mut`",
+                )
+                .label("las constantes no cambian")
+                .hint("cópiala antes: `let mut x = CONSTANTE;`"),
+            );
+            return error(span);
+        }
+        if let (Root::Local(l), true) = (&p.root, p.proj.is_empty()) {
+            self.locals[*l].addr_taken = true;
+        }
+        TExpr {
+            ty: Ty::Ref(mutable, Arc::new(p.ty.clone())),
+            kind: TExprKind::Ref(mutable, p),
+            span,
+        }
+    }
+
+    // --- Control de flujo ----------------------------------------------------
+
+    /// Tipo común de dos ramas; `None` si son incompatibles.
+    fn join(&mut self, a: &Ty, b: &Ty) -> Option<Ty> {
+        match (self.shallow(a), self.shallow(b)) {
+            (Ty::Never, t) | (t, Ty::Never) => Some(t),
+            (Ty::Error, _) | (_, Ty::Error) => Some(Ty::Error),
+            (x, y) => self.unify(&x, &y).then_some(x),
+        }
+    }
+
+    fn if_expr(
+        &mut self,
+        span: Span,
+        c: &Expr,
+        t: &ast::Block,
+        f: Option<&Expr>,
+        expected: Option<&Ty>,
+    ) -> TExpr {
+        let cond = self.check(c, &Ty::Bool, "la condición del `if`");
+        let expected = if f.is_some() { expected } else { None };
+        let mut then = self.block(t, expected);
+        let Some(f) = f else {
+            let ty = self.shallow(&then.ty);
+            if !matches!(ty, Ty::Unit | Ty::Never | Ty::Error) {
+                let shown = self.show(&ty);
+                self.s.diags.push(
+                    Diagnostic::error("E0317", span, "`if` sin `else` no puede dar un valor")
+                        .label(format!("la rama produce `{shown}`"))
+                        .hint("añade una rama `else` o un `;` al final del bloque"),
+                );
+                return error(span);
+            }
+            then.ty = if ty == Ty::Never { ty } else { Ty::Unit };
+            return TExpr {
+                kind: TExprKind::If(Box::new(cond), then, None),
+                ty: Ty::Unit,
+                span,
+            };
+        };
+        let first = then.ty.clone();
+        let want = match self.shallow(&first) {
+            Ty::Never | Ty::Error => expected.cloned(),
+            t => Some(t),
+        };
+        let other = self.expr(f, want.as_ref());
+        let Some(ty) = self.join(&first, &other.ty) else {
+            let at = then.tail.as_ref().map_or(t.span, |e| e.span);
+            let (a, b) = (self.show(&first), self.show(&other.ty));
+            let end = match &f.kind {
+                ExprKind::Block(b) => b.tail.as_ref().map_or(f.span, |e| e.span),
+                _ => f.span,
+            };
+            self.s.diags.push(
+                Diagnostic::error("E0308", end, "las ramas del `if` tienen tipos distintos")
+                    .label(format!("se esperaba `{a}` y se encontró `{b}`"))
+                    .also(at, format!("esta rama es `{a}`")),
+            );
+            return error(span);
+        };
+        TExpr {
+            kind: TExprKind::If(Box::new(cond), then, Some(Box::new(other))),
+            ty,
+            span,
+        }
+    }
+
+    fn for_expr(
+        &mut self,
+        span: Span,
+        var: &ast::Ident,
+        lo: &Expr,
+        hi: &Expr,
+        inclusive: bool,
+        body: &ast::Block,
+    ) -> TExpr {
+        let a = self.expr(lo, None);
+        let a = self.scalar(a);
+        let b = self.expr(hi, Some(&a.ty.clone()));
+        let b = self.scalar(b);
+        let (x, y) = (self.shallow(&a.ty), self.shallow(&b.ty));
+        let mut ty = x.clone();
+        for (t, e) in [(&x, lo), (&y, hi)] {
+            if !t.is_int() && !matches!(t, Ty::Error | Ty::Never) {
+                let shown = self.show(t);
+                self.s.diags.push(
+                    Diagnostic::error("E0277", e.span, "el rango de un `for` debe ser de enteros")
+                        .label(format!("se encontró `{shown}`")),
+                );
+                ty = Ty::Error;
+            }
+        }
+        if ty != Ty::Error && !self.unify(&x, &y) {
+            self.mismatch(b.span, &x, &y, "el rango del `for`");
+            ty = Ty::Error;
+        }
+        if ty == Ty::Never {
+            ty = Ty::Error;
+        }
+        let (id, block) = self.scoped(|cx| {
+            let id = cx.declare(var, ty, false);
+            (id, cx.loop_body(body, None).0)
+        });
+        TExpr {
+            kind: TExprKind::For {
+                var: id,
+                lo: Box::new(a),
+                hi: Box::new(b),
+                inclusive,
+                body: block,
+            },
+            ty: Ty::Unit,
+            span,
+        }
+    }
+
+    fn match_expr(
+        &mut self,
+        span: Span,
+        s: &Expr,
+        arms: &[ast::Arm],
+        expected: Option<&Ty>,
+    ) -> TExpr {
+        let scrut = self.expr(s, None);
+        let mut ty = self.shallow(&scrut.ty);
+        // `match` sobre `&Enum` o `&mut Enum`: los datos se capturan por referencia.
+        let mut by_ref = None;
+        if let Ty::Ref(m, inner) = &ty {
+            if let Ty::Enum(_) = **inner {
+                by_ref = Some(*m);
+                ty = (**inner).clone();
+            }
+        }
+        let scrut = match (&ty, scrut.kind) {
+            (Ty::Error | Ty::Never, _) => {
+                for a in arms {
+                    self.scoped(|cx| {
+                        cx.expr(&a.body, expected);
+                    });
+                    if self.s.diags.full() {
+                        break;
+                    }
+                }
+                return error(span);
+            }
+            (Ty::Enum(_), kind) => {
+                let mut p = match kind {
+                    TExprKind::Read(p) => p,
+                    TExprKind::Ref(_, p) if by_ref.is_some() => p,
+                    kind => {
+                        let l = self.hidden(scrut.ty.clone(), s.span);
+                        let v = TExpr {
+                            kind,
+                            ty: scrut.ty.clone(),
+                            span: s.span,
+                        };
+                        Place {
+                            root: Root::Temp(l, Box::new(v)),
+                            proj: Vec::new(),
+                            ty: scrut.ty.clone(),
+                            span: s.span,
+                        }
+                    }
+                };
+                self.auto_deref(&mut p);
+                if by_ref.is_none() {
+                    // Se mira el valor en su sitio: capturar el dato lo copia.
+                    p.ty = ty.clone();
+                }
+                Scrutinee::Place(p)
+            }
+            (Ty::Bool | Ty::I32 | Ty::U32 | Ty::IntVar(_), kind) => {
+                Scrutinee::Value(Box::new(TExpr { kind, ..scrut }))
+            }
+            _ => {
+                let shown = self.show(&ty);
+                self.s.diags.push(
+                    Diagnostic::error(
+                        "S0007",
+                        s.span,
+                        format!("no se puede usar `match` sobre `{shown}`"),
+                    )
+                    .label("solo enums, enteros y `bool`")
+                    .hint("si es una referencia a un entero, usa `match *r`"),
+                );
+                return error(span);
+            }
+        };
+        let mut result = Ty::Never;
+        let mut first_arm: Option<Span> = None;
+        let mut out: Vec<TArm> = Vec::new();
+        for a in arms {
+            let want = match self.shallow(&result) {
+                Ty::Never | Ty::Error => expected.cloned(),
+                t => Some(t),
+            };
+            let arm = self.scoped(|cx| cx.arm(a, &ty, by_ref, want.as_ref()));
+            match self.join(&result, &arm.body.ty) {
+                Some(t) => result = t,
+                None => {
+                    let (x, y) = (self.show(&result), self.show(&arm.body.ty));
+                    let mut d = Diagnostic::error(
+                        "E0308",
+                        a.body.span,
+                        "los brazos del `match` tienen tipos distintos",
+                    )
+                    .label(format!("se esperaba `{x}` y se encontró `{y}`"));
+                    if let Some(f) = first_arm {
+                        d = d.also(f, format!("este brazo es `{x}`"));
+                    }
+                    self.s.diags.push(d);
+                    result = Ty::Error;
+                }
+            }
+            if first_arm.is_none() && self.shallow(&arm.body.ty) != Ty::Never {
+                first_arm = Some(a.body.span);
+            }
+            out.push(arm);
+        }
+        self.exhaustive(s.span, &ty, arms, &out);
+        TExpr {
+            kind: TExprKind::Match(scrut, out),
+            ty: result,
+            span,
+        }
+    }
+
+    fn exhaustive(&mut self, span: Span, ty: &Ty, arms: &[ast::Arm], out: &[TArm]) {
+        let ty = match self.shallow(ty) {
+            Ty::IntVar(_) => Ty::I32,
+            t => t,
+        };
+        let mut unreachable = Vec::new();
+        let mut cover = Coverage::new(&self.s.types, &ty);
+        for (a, t) in arms.iter().zip(out) {
+            for (src, p) in a.pats.iter().zip(&t.pats) {
+                let useful = if t.guard.is_some() {
+                    cover.useful(p)
+                } else {
+                    cover.add(p)
+                };
+                if !useful {
+                    unreachable.push(src.span);
+                }
+            }
+        }
+        let missing = cover.missing();
+        for s in unreachable {
+            self.s.diags.push(
+                Diagnostic::warning("unreachable_patterns", s, "patrón inalcanzable")
+                    .label("los brazos anteriores ya cubren estos valores"),
+            );
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let shown: Vec<String> = missing.iter().take(4).map(|m| format!("`{m}`")).collect();
+        let more = missing.len().saturating_sub(4);
+        let list = shown.join(", ")
+            + &if more > 0 {
+                format!(" y {more} más")
+            } else {
+                String::new()
+            };
+        self.s.diags.push(
+            Diagnostic::error(
+                "E0004",
+                span,
+                format!("`match` no exhaustivo: falta {list}"),
+            )
+            .label("hay valores sin ningún brazo")
+            .hint("añade los brazos que faltan o un comodín `_ => …`"),
+        );
+    }
+
+    fn arm(&mut self, a: &ast::Arm, ty: &Ty, by_ref: Option<bool>, want: Option<&Ty>) -> TArm {
+        let mut pats = Vec::new();
+        for p in &a.pats {
+            pats.push(self.pattern(p, ty, by_ref, false));
+        }
+        let binds = |p: &TPat| match p {
+            TPat::Bind(_) | TPat::BindRef(..) => true,
+            TPat::Variant(_, Some(i)) => matches!(**i, TPat::Bind(_) | TPat::BindRef(..)),
+            _ => false,
+        };
+        if pats.len() > 1 {
+            if let Some(i) = pats.iter().position(binds) {
+                self.s.diags.push(
+                    Diagnostic::error("E0408", a.pats[i].span, "variable en un patrón con `|`")
+                        .label("no estaría definida en las otras alternativas")
+                        .hint("separa las alternativas en brazos distintos"),
+                );
+            }
+        }
+        let guard = a
+            .guard
+            .as_ref()
+            .map(|g| self.check(g, &Ty::Bool, "la guarda del `match`"));
+        let body = self.expr(&a.body, want);
+        TArm { pats, guard, body }
+    }
+
+    fn pattern(&mut self, p: &ast::Pat, ty: &Ty, by_ref: Option<bool>, nested: bool) -> TPat {
+        let ty = self.shallow(ty);
+        let wrong = |cx: &mut Self, found: &str| {
+            let shown = cx.show(&ty);
+            cx.s.diags.push(
+                Diagnostic::error("E0308", p.span, "el patrón no corresponde al valor")
+                    .label(format!("se esperaba un patrón de `{shown}` y es {found}")),
+            );
+            TPat::Wild
+        };
+        match &p.kind {
+            PatKind::Wild => TPat::Wild,
+            PatKind::Bool(b) => match ty {
+                Ty::Bool => TPat::Range(*b as i64, *b as i64),
+                _ => wrong(self, "un `bool`"),
+            },
+            PatKind::Int(lo, hi) => {
+                if !ty.is_int() {
+                    return wrong(self, "un entero");
+                }
+                self.int_pattern(p.span, &ty, *lo, *hi)
+            }
+            PatKind::Name(n) => {
+                if let Some(&id) = self.s.const_names.get(n) {
+                    let cty = self.s.const_types[id].clone();
+                    let scalar = cty.is_int() || cty == Ty::Bool;
+                    if !scalar || !self.unify(&cty, &ty) {
+                        return wrong(self, &format!("la constante `{n}`"));
+                    }
+                    let v = match self.s.const_value(id, p.span) {
+                        Some(ConstVal::Int(v)) => *v,
+                        _ => return TPat::Wild,
+                    };
+                    let v = if cty == Ty::I32 {
+                        v as i32 as i64
+                    } else {
+                        v as i64
+                    };
+                    return TPat::Range(v, v);
+                }
+                let id = ast::Ident {
+                    name: n.clone(),
+                    span: p.span,
+                };
+                if let (true, Some(m)) = (nested, by_ref) {
+                    let l = self.declare(&id, Ty::Ref(m, Arc::new(ty)), false);
+                    return TPat::BindRef(l, m);
+                }
+                if let (false, Some(_), Ty::Enum(_)) = (nested, by_ref, &ty) {
+                    self.s.diags.push(
+                        Diagnostic::error(
+                            "S0007",
+                            p.span,
+                            "no se puede capturar aquí el enum entero",
+                        )
+                        .label("usa `_` y la referencia original"),
+                    );
+                    return TPat::Wild;
+                }
+                TPat::Bind(self.declare(&id, ty, false))
+            }
+            PatKind::Variant(en, v, inner) => {
+                let Some((id, i)) = self.find_variant(en, v) else {
+                    return TPat::Wild;
+                };
+                if ty != Ty::Enum(id) {
+                    return wrong(self, &format!("una variante de `{}`", en.name));
+                }
+                let payload = self.s.types.enums[id].variants[i].1.clone();
+                match (payload, inner) {
+                    (None, None) => TPat::Variant(i, None),
+                    (Some(t), Some(q)) => {
+                        TPat::Variant(i, Some(Box::new(self.pattern(q, &t, by_ref, true))))
+                    }
+                    (payload, _) => {
+                        let msg = if payload.is_some() {
+                            format!("lleva un dato: escribe `{}::{}(_)`", en.name, v.name)
+                        } else {
+                            "no lleva datos".to_owned()
+                        };
+                        self.s.diags.push(
+                            Diagnostic::error("E0023", p.span, "patrón de variante incorrecto")
+                                .label(msg),
+                        );
+                        TPat::Wild
+                    }
+                }
+            }
+        }
+    }
+
+    fn int_pattern(&mut self, span: Span, ty: &Ty, lo: i64, hi: i64) -> TPat {
+        // Un tipo aún sin decidir se queda en `i32`: su dominio hace falta ya.
+        if let Ty::IntVar(_) = ty {
+            self.unify(ty, &Ty::I32);
+        }
+        let (min, max) = match ty {
+            Ty::U32 => (0, u32::MAX as i64),
+            _ => (i32::MIN as i64, i32::MAX as i64),
+        };
+        if lo < min || hi > max {
+            let shown = self.show(ty);
+            self.s.diags.push(
+                Diagnostic::error("L0006", span, format!("el patrón no cabe en `{shown}`"))
+                    .label("fuera de rango"),
+            );
+            return TPat::Wild;
+        }
+        TPat::Range(lo, hi)
+    }
+}
+
+fn is_intrinsic(name: &str) -> bool {
+    Intrinsic::ALL.iter().any(|i| i.name() == name)
+}

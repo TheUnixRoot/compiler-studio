@@ -1,0 +1,367 @@
+//! AST tipado: nombres resueltos, tipos concretos y desreferencias explícitas.
+//!
+//! Lo produce `sema`; lo consumen el intérprete de referencia (`eval`) y la bajada a IR (`lower`).
+
+use crate::ast::BinOp;
+use crate::span::Span;
+use std::fmt;
+use std::sync::Arc;
+
+pub type LocalId = usize;
+pub type FnId = usize;
+pub type ConstId = usize;
+
+/// Tamaño máximo de un tipo, en palabras de 32 bits.
+pub const MAX_TYPE_WORDS: u64 = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ty {
+    I32,
+    U32,
+    Bool,
+    Unit,
+    /// `&str`: dirección de una cadena en `.rodata`.
+    Str,
+    Array(Arc<Ty>, u32),
+    Struct(usize),
+    Enum(usize),
+    /// `&T` o `&mut T` (`true`).
+    Ref(bool, Arc<Ty>),
+    /// Tipo de lo que nunca termina (`return`, `break`, `loop {}`).
+    Never,
+    /// Entero aún sin decidir entre `i32` y `u32`. No sobrevive a `sema`.
+    IntVar(usize),
+    /// Hubo un error: compatible con todo para no encadenar mensajes.
+    Error,
+}
+
+impl Ty {
+    pub fn is_int(&self) -> bool {
+        matches!(self, Ty::I32 | Ty::U32 | Ty::IntVar(_))
+    }
+    /// Cabe en un registro.
+    pub fn is_scalar(&self) -> bool {
+        matches!(
+            self,
+            Ty::I32 | Ty::U32 | Ty::Bool | Ty::Str | Ty::Ref(..) | Ty::IntVar(_)
+        )
+    }
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self, Ty::Array(..) | Ty::Struct(_) | Ty::Enum(_))
+    }
+}
+
+#[derive(Debug)]
+pub struct StructDef {
+    pub name: Arc<str>,
+    pub fields: Vec<(Arc<str>, Ty)>,
+    pub copy: bool,
+    pub words: u32,
+    pub span: Span,
+}
+
+impl StructDef {
+    /// Desplazamiento en palabras del campo `i`.
+    pub fn offset(&self, i: usize, types: &Types) -> u32 {
+        self.fields[..i].iter().map(|(_, t)| types.words(t)).sum()
+    }
+}
+
+#[derive(Debug)]
+pub struct EnumDef {
+    pub name: Arc<str>,
+    pub variants: Vec<(Arc<str>, Option<Ty>)>,
+    pub copy: bool,
+    pub span: Span,
+}
+
+impl EnumDef {
+    pub fn has_payload(&self) -> bool {
+        self.variants.iter().any(|(_, p)| p.is_some())
+    }
+    /// Discriminante y, si alguna variante lleva dato, una palabra más.
+    pub fn words(&self) -> u32 {
+        1 + self.has_payload() as u32
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Types {
+    pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
+}
+
+impl Types {
+    /// Tamaño en palabras de 32 bits.
+    pub fn words(&self, t: &Ty) -> u32 {
+        match t {
+            Ty::Unit | Ty::Never | Ty::Error => 0,
+            Ty::Array(e, n) => self.words(e).saturating_mul(*n),
+            Ty::Struct(id) => self.structs.get(*id).map_or(0, |s| s.words),
+            Ty::Enum(id) => self.enums.get(*id).map_or(0, EnumDef::words),
+            _ => 1,
+        }
+    }
+    pub fn is_copy(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Array(..) | Ty::Ref(true, _) => false,
+            Ty::Struct(id) => self.structs.get(*id).is_some_and(|s| s.copy),
+            Ty::Enum(id) => self.enums.get(*id).is_some_and(|e| e.copy),
+            _ => true,
+        }
+    }
+    pub fn show<'a>(&'a self, ty: &'a Ty) -> ShowTy<'a> {
+        ShowTy { types: self, ty }
+    }
+}
+
+pub struct ShowTy<'a> {
+    types: &'a Types,
+    ty: &'a Ty,
+}
+
+impl fmt::Display for ShowTy<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.ty {
+            Ty::I32 => f.write_str("i32"),
+            Ty::U32 => f.write_str("u32"),
+            Ty::Bool => f.write_str("bool"),
+            Ty::Unit => f.write_str("()"),
+            Ty::Str => f.write_str("&str"),
+            Ty::Array(e, n) => write!(f, "[{}; {n}]", self.types.show(e)),
+            Ty::Struct(id) => f.write_str(self.types.structs.get(*id).map_or("?", |s| &s.name)),
+            Ty::Enum(id) => f.write_str(self.types.enums.get(*id).map_or("?", |e| &e.name)),
+            Ty::Ref(true, t) => write!(f, "&mut {}", self.types.show(t)),
+            Ty::Ref(false, t) => write!(f, "&{}", self.types.show(t)),
+            Ty::Never => f.write_str("!"),
+            Ty::IntVar(_) => f.write_str("entero"),
+            Ty::Error => f.write_str("{error}"),
+        }
+    }
+}
+
+/// Valor de una constante.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstVal {
+    /// `i32`, `u32` o `bool`, como patrón de bits.
+    Int(u32),
+    Str(Arc<str>),
+    /// Array o struct.
+    Agg(Vec<ConstVal>),
+    Enum(u32, u32),
+    Unit,
+}
+
+#[derive(Debug)]
+pub struct ConstDef {
+    pub name: Arc<str>,
+    pub ty: Ty,
+    pub value: ConstVal,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct LocalInfo {
+    /// Vacío en los temporales del compilador.
+    pub name: Arc<str>,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub param: bool,
+    /// Se toma su dirección: tiene que vivir en memoria.
+    pub addr_taken: bool,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct TFn {
+    pub name: Arc<str>,
+    pub params: Vec<LocalId>,
+    pub ret: Ty,
+    pub locals: Vec<LocalInfo>,
+    pub body: TBlock,
+    pub span: Span,
+}
+
+#[derive(Debug, Default)]
+pub struct TProgram {
+    pub types: Types,
+    pub consts: Vec<ConstDef>,
+    pub fns: Vec<TFn>,
+    pub main: FnId,
+}
+
+#[derive(Debug)]
+pub struct TBlock {
+    pub stmts: Vec<TStmt>,
+    pub tail: Option<Box<TExpr>>,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum TStmt {
+    Let(LocalId, TExpr),
+    Expr(TExpr),
+}
+
+#[derive(Debug)]
+pub struct TExpr {
+    pub kind: TExprKind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TUnOp {
+    /// `-x`
+    Neg,
+    /// `!x` sobre enteros
+    BitNot,
+    /// `!x` sobre `bool`
+    BoolNot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intrinsic {
+    PrintI32,
+    PrintHex,
+    PrintChar,
+    PrintStr,
+    MmioRead,
+    MmioWrite,
+}
+
+impl Intrinsic {
+    pub const ALL: [Intrinsic; 6] = [
+        Intrinsic::PrintI32,
+        Intrinsic::PrintHex,
+        Intrinsic::PrintChar,
+        Intrinsic::PrintStr,
+        Intrinsic::MmioRead,
+        Intrinsic::MmioWrite,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Intrinsic::PrintI32 => "print_i32",
+            Intrinsic::PrintHex => "print_hex",
+            Intrinsic::PrintChar => "print_char",
+            Intrinsic::PrintStr => "print_str",
+            Intrinsic::MmioRead => "mmio_read",
+            Intrinsic::MmioWrite => "mmio_write",
+        }
+    }
+    /// Tipos de los parámetros y del resultado.
+    pub fn signature(self) -> (&'static [Ty], Ty) {
+        match self {
+            Intrinsic::PrintI32 => (&[Ty::I32], Ty::Unit),
+            Intrinsic::PrintHex | Intrinsic::PrintChar => (&[Ty::U32], Ty::Unit),
+            Intrinsic::PrintStr => (&[Ty::Str], Ty::Unit),
+            Intrinsic::MmioRead => (&[Ty::U32], Ty::U32),
+            Intrinsic::MmioWrite => (&[Ty::U32, Ty::U32], Ty::Unit),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum TExprKind {
+    /// `i32`, `u32` o `bool`, como patrón de bits.
+    Int(u32),
+    Str(Arc<str>),
+    Unit,
+    /// Leer un lugar: copia o, si el tipo no es `Copy`, movimiento.
+    Read(Place),
+    Unary(TUnOp, Box<TExpr>),
+    /// Operandos del mismo tipo, salvo en los desplazamientos.
+    Binary(BinOp, Box<TExpr>, Box<TExpr>),
+    And(Box<TExpr>, Box<TExpr>),
+    Or(Box<TExpr>, Box<TExpr>),
+    /// Conversión entre `i32`, `u32`, `bool` y enums sin datos.
+    Cast(Box<TExpr>),
+    Assign(Place, Box<TExpr>),
+    AssignOp(BinOp, Place, Box<TExpr>),
+    Call(FnId, Vec<TExpr>),
+    Intrinsic(Intrinsic, Vec<TExpr>),
+    Array(Vec<TExpr>),
+    Repeat(Box<TExpr>, u32),
+    /// Campos en el orden en que se escribieron.
+    Struct(usize, Vec<(usize, TExpr)>),
+    Enum(usize, usize, Option<Box<TExpr>>),
+    /// `a.len()`: solo cuenta como uso de `a`.
+    Len(Place, u32),
+    Ref(bool, Place),
+    If(Box<TExpr>, TBlock, Option<Box<TExpr>>),
+    While(Box<TExpr>, TBlock),
+    Loop(TBlock),
+    For {
+        var: LocalId,
+        lo: Box<TExpr>,
+        hi: Box<TExpr>,
+        inclusive: bool,
+        body: TBlock,
+    },
+    Match(Scrutinee, Vec<TArm>),
+    Block(TBlock),
+    Break(Option<Box<TExpr>>),
+    Continue,
+    Return(Option<Box<TExpr>>),
+}
+
+/// Lugar de memoria: raíz y camino hasta la parte designada.
+#[derive(Debug)]
+pub struct Place {
+    pub root: Root,
+    pub proj: Vec<Proj>,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum Root {
+    Local(LocalId),
+    Const(ConstId),
+    /// Valor temporal que se guarda en una variable oculta antes de usarlo.
+    Temp(LocalId, Box<TExpr>),
+}
+
+#[derive(Debug)]
+pub struct Proj {
+    pub kind: ProjKind,
+    /// Tipo tras aplicar la proyección.
+    pub ty: Ty,
+}
+
+#[derive(Debug)]
+pub enum ProjKind {
+    /// Seguir una referencia; `true` si es `&mut`.
+    Deref(bool),
+    Field(usize),
+    /// Índice y longitud del array.
+    Index(Box<TExpr>, u32),
+}
+
+#[derive(Debug)]
+pub enum Scrutinee {
+    /// Entero o `bool`.
+    Value(Box<TExpr>),
+    /// Enum, inspeccionado sin moverlo.
+    Place(Place),
+}
+
+#[derive(Debug)]
+pub struct TArm {
+    pub pats: Vec<TPat>,
+    pub guard: Option<TExpr>,
+    pub body: TExpr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TPat {
+    Wild,
+    /// Captura el valor (copia, o movimiento si es un enum no `Copy`).
+    Bind(LocalId),
+    /// Captura una referencia al dato de la variante.
+    BindRef(LocalId, bool),
+    /// Rango inclusivo; con `bool`, 0 y 1. El valor se interpreta según el tipo.
+    Range(i64, i64),
+    Variant(usize, Option<Box<TPat>>),
+}
