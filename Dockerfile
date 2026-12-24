@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 # --- Compilación -------------------------------------------------------------
 FROM rust:1-slim-bookworm AS builder
 WORKDIR /src

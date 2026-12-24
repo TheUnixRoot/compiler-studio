@@ -11,9 +11,9 @@
 | H2 IR + optimizador | hecho |
 | H3 Backends + VMs + invariante de oro | hecho |
 | H4 Servidor + API + CLI | hecho |
-| H5 Web | en curso |
-| H6 Empaquetado y CI | pendiente |
-| H7 Revisión adversarial + README | pendiente |
+| H5 Web | hecho |
+| H6 Empaquetado y CI | hecho |
+| H7 Revisión adversarial + README | en curso |
 
 ## Decisiones de diseño
 
@@ -45,3 +45,10 @@
   (`report.rs`). El trabajo pesado va a `spawn_blocking` con un semáforo; máximo 50 M ciclos.
   Que el programa no compile no es un error HTTP: `200` con `ok: false` y diagnósticos.
 - **Códigos de salida de la CLI**: 1 no compila, 2 uso, 3 error de ejecución, 4 sin verificar.
+- **Web**: módulos ES sin dependencias (`web/js`); un color por línea del fuente y `data-src` en cada
+  fila de IR/ensamblador/AST para sincronizar. Todo texto del usuario entra como texto, no como HTML.
+  Probada con Playwright desde fuera del repositorio (no hay Node en el proyecto).
+- **Ejecutable Linux distribuible**: estático con musl. Enlazado con la glibc de una distribución
+  reciente no arranca en Debian 12.
+- **Docker**: en el entorno de desarrollo Docker Hub está bloqueado; se probó la etapa de ejecución
+  (distroless) con el binario ya compilado y las instrucciones de la etapa de compilación por separado.

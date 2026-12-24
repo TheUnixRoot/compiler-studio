@@ -3,7 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LINUX=x86_64-unknown-linux-gnu
+# Con musl el ejecutable es estático y no depende de la glibc de cada distribución.
+LINUX=x86_64-unknown-linux-musl
+if [[ ! -d "$(rustc --print target-libdir --target "$LINUX" 2>/dev/null || true)" ]]; then
+    echo "    Falta el target $LINUX (rustup target add $LINUX): se enlaza con la glibc local"
+    LINUX=x86_64-unknown-linux-gnu
+fi
 WINDOWS=x86_64-pc-windows-gnu
 mkdir -p dist
 
