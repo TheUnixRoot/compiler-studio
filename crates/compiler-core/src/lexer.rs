@@ -412,15 +412,19 @@ impl Lexer<'_> {
                     break;
                 }
                 Some('"') => break,
-                Some('\\') if self.peek() == Some('\n') => {
+                Some('\\') if matches!(self.peek(), Some('\n' | '\r')) => {
                     // Una barra al final de línea une con la siguiente, sin su sangría.
                     self.take_while(char::is_whitespace);
                 }
                 Some('\\') => match self.escape(at) {
                     Some('\0') => self.zero_in_string(at),
+                    // Un fin de línea de Windows cuenta como uno solo.
+                    Some('\r') if self.peek() == Some('\n') => {}
                     c => s.extend(c),
                 },
                 Some('\0') => self.zero_in_string(at),
+                // Un fin de línea de Windows cuenta como uno solo.
+                Some('\r') if self.peek() == Some('\n') => {}
                 Some(c) => s.push(c),
             }
         }

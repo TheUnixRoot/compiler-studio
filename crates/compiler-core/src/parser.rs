@@ -421,7 +421,8 @@ impl Parser<'_> {
                     self.span(),
                     "solo hay variantes simples `A` o con un dato `B(i32)`",
                 )
-                .label("no admitido en Mini-Rust");
+                .label("no admitido en Mini-Rust")
+                .hint("si necesitas más datos, guárdalos en un `struct` junto al enum");
                 return self.fail(d);
             }
             variants.push(Variant { name: v, payload });
@@ -492,7 +493,8 @@ impl Parser<'_> {
         } else if self.is("&") || self.is("&&") {
             if self.is("&&") {
                 let d = Diagnostic::error("P0004", start, "no hay referencias a referencias")
-                    .label("usa un solo `&`");
+                    .label("usa un solo `&`")
+                    .hint("una referencia ya da acceso al valor: quita el `&` que sobra");
                 return self.fail(d);
             }
             self.pos += 1;
@@ -718,7 +720,8 @@ impl Parser<'_> {
         };
         if p == "&&" {
             let d = Diagnostic::error("P0004", start, "no hay referencias a referencias")
-                .label("usa un solo `&`");
+                .label("usa un solo `&`")
+                .hint("una referencia ya da acceso al valor: quita el `&` que sobra");
             return self.fail(d);
         }
         if !matches!(p, "-" | "!" | "*" | "&") {
@@ -960,7 +963,8 @@ impl Parser<'_> {
         while !self.is("}") {
             if self.is("..") {
                 let d = Diagnostic::error("P0004", self.span(), "no hay sintaxis `..base`")
-                    .label("escribe todos los campos");
+                    .label("escribe todos los campos")
+                    .hint("repite los que no cambian: `S { a: x.a, b: 2 }`");
                 return self.fail(d);
             }
             let f = self.ident("el nombre de un campo")?;
@@ -983,6 +987,7 @@ impl Parser<'_> {
         if self.is_kw("let") {
             let d = Diagnostic::error("P0004", self.span(), format!("no existe `{kw} let`"))
                 .label("no admitido en Mini-Rust")
+                .hint("si necesitas más datos, guárdalos en un `struct` junto al enum")
                 .hint("usa `match` con un brazo `_`");
             return self.fail(d);
         }

@@ -680,7 +680,8 @@ impl<'a> Sema<'a> {
             if !matches!(self.sigs[id].ret, Ty::I32 | Ty::Unit | Ty::Error) {
                 self.diags.push(
                     Diagnostic::error("E0277", t.span, "tipo de retorno de `main` no válido")
-                        .label("debe ser `i32` o nada"),
+                        .label("debe ser `i32` o nada")
+                    .hint("devuelve un `i32`, o escribe `fn main()` y muestra el resultado con `print_i32`"),
                 );
             }
         }

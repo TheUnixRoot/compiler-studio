@@ -1,6 +1,6 @@
 //! Parte común de Mini-MIPS32 y Mini-ARM32: comprobaciones, asignación y ensamblado.
 
-use super::legalize::{hoist_constants, legalize, no_room, no_strings};
+use super::legalize::{hoist_constants, legalize, no_room, no_strings, Dmem};
 use super::{mini_arm, mini_mips, Asm, CodeStats, CompiledOutput, TargetArch};
 use super::{IMEM_SMALL, IMEM_WORDS};
 use crate::devices::PrintKind;
@@ -107,32 +107,21 @@ pub(super) fn generate(
     } else {
         opt::reorder(&mut f);
     }
+    // Llevar las constantes a la entrada puede agotar los registros y, con ellos, `dmem`:
+    // en ese caso se construyen donde se usan.
+    let mut plain = f.clone();
+    let before = dmem.clone();
     hoist_constants(&mut f, mips, level);
-    opt::reorder(&mut f);
-    let returns = f.returns;
-    let hints: Vec<(Reg, u8)> = f
-        .blocks
-        .iter()
-        .filter_map(|b| match b.term {
-            Term::Ret(Some(Operand::Reg(r))) => Some((r, if mips { 2 } else { 0 })),
-            _ => None,
-        })
-        .collect();
-    let pool: &[u8] = if mips {
-        &mini_mips::POOL
-    } else {
-        &mini_arm::POOL
-    };
-    let alloc = allocate(&Request {
-        f: &f,
-        pool,
-        clobbers: &|_| 0,
-        hints: &hints,
-    });
-    let spills: Option<Vec<u32>> = (0..alloc.spills.max(1)).map(|_| dmem.alloc(1)).collect();
-    let Some(spills) = spills else {
+    let mut fit = place(&mut f, &mut dmem, mips);
+    if fit.is_none() {
+        dmem = before;
+        fit = place(&mut plain, &mut dmem, mips);
+        f = plain;
+    }
+    let Some((alloc, spills)) = fit else {
         return Err(vec![no_room(main_span)]);
     };
+    let returns = f.returns;
     let spilled = alloc.spills;
     let homes = Homes { alloc, spills };
     let mut code = if mips {
@@ -188,6 +177,33 @@ pub(super) fn generate(
         returns,
         diagnostics,
     })
+}
+
+/// Reparte registros y reserva una palabra por derrame. `None` si no caben.
+fn place(f: &mut Func, dmem: &mut Dmem, mips: bool) -> Option<(Allocation, Vec<u32>)> {
+    opt::reorder(f);
+    let result = if mips { 2 } else { 0 };
+    let hints: Vec<(Reg, u8)> = f
+        .blocks
+        .iter()
+        .filter_map(|b| match b.term {
+            Term::Ret(Some(Operand::Reg(r))) => Some((r, result)),
+            _ => None,
+        })
+        .collect();
+    let pool: &[u8] = if mips {
+        &mini_mips::POOL
+    } else {
+        &mini_arm::POOL
+    };
+    let alloc = allocate(&Request {
+        f,
+        pool,
+        clobbers: &|_| 0,
+        hints: &hints,
+    });
+    let spills: Option<Vec<u32>> = (0..alloc.spills.max(1)).map(|_| dmem.alloc(1)).collect();
+    Some((alloc, spills?))
 }
 
 fn header(target: TargetArch, words: usize) -> Vec<super::AsmLine> {

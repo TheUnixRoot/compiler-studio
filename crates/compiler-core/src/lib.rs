@@ -125,7 +125,8 @@ pub fn compile(source: &str, target: TargetArch, level: u8) -> Compilation {
                     out.output = Some(o);
                 }
                 Err(e) => {
-                    out.diagnostics.extend(e);
+                    out.diagnostics
+                        .extend(e.into_iter().map(Diagnostic::complete));
                     out.diagnostics.sort_by_key(|d| !d.is_error());
                 }
             }
@@ -162,4 +163,5 @@ pub(crate) fn internal_error() -> Diagnostic {
         "error interno del compilador",
     )
     .label("esto es un fallo de compiler-studio, no de tu programa")
+    .complete()
 }

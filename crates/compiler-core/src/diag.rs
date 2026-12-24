@@ -70,6 +70,13 @@ impl Diagnostic {
         self.hint = Some(text.into());
         self
     }
+    /// Todo error lleva una pista: si no tiene una propia, la habitual para su código.
+    pub fn complete(mut self) -> Self {
+        if self.is_error() && self.hint.is_none() {
+            self.hint = Some(usual_hint(&self.code).to_owned());
+        }
+        self
+    }
     pub fn is_error(&self) -> bool {
         self.severity == Severity::Error
     }
@@ -111,7 +118,58 @@ impl Diagnostics {
     pub fn into_vec(mut self) -> Vec<Diagnostic> {
         self.list
             .sort_by_key(|d| (!d.is_error(), d.span.start, d.span.end));
-        self.list
+        self.list.into_iter().map(Diagnostic::complete).collect()
+    }
+}
+
+fn usual_hint(code: &str) -> &'static str {
+    match code {
+        "E0015" => "escribe un literal o una operación entre constantes",
+        "E0023" => "escribe la variante como en su definición: `A` o `B(x)`",
+        "E0030" => "intercambia los extremos",
+        "E0061" => "compara la llamada con la definición",
+        "E0062" => "borra uno de los dos",
+        "E0063" => "añade los que faltan con un valor inicial, por ejemplo `0`",
+        "E0070" => "a la izquierda de `=` va una variable, un campo o un elemento de array",
+        "E0080" => "corrige el valor: esta operación fallaría siempre",
+        "E0268" => "usa `return` para salir de la función, o mete el código en un bucle",
+        "E0277" => "convierte el valor con `as i32` o `as u32`",
+        "E0308" => "cambia la expresión o el tipo; entre enteros puedes convertir con `as`",
+        "E0369" => "los dos operandos deben ser del mismo tipo; entre enteros convierte uno con `as`",
+        "E0382" => "usa el valor antes de moverlo, o pásalo por referencia con `&`",
+        "E0384" | "E0594" | "E0596" => "declara la variable con `let mut` o recibe un `&mut`",
+        "E0391" => "da a una de ellas un valor que no dependa de las demás",
+        "E0412" => "los tipos básicos son `i32`, `u32` y `bool`; los demás se definen con `struct` o `enum`",
+        "E0415" | "E0428" => "cambia el nombre de uno de los dos",
+        "E0422" => "defínelo con `struct Nombre { campo: i32 }`",
+        "E0425" => "comprueba cómo está escrito y que esté declarado en este bloque o en uno exterior",
+        "E0433" => "defínelo con `enum Nombre { A, B }`",
+        "E0435" => "usa un literal u otra `const`",
+        "E0560" | "E0599" => "comprueba el nombre en la definición del tipo",
+        "E0572" => "mueve el `return` dentro de una función",
+        "E0580" => "para los datos de entrada usa constantes o `mmio_read`",
+        "E0600" => "`-` es para `i32`; `!`, para enteros y `bool`",
+        "E0605" => "`as` convierte entre `i32`, `u32`, `bool` y enums sin datos",
+        "E0608" => "solo se indexan los arrays `[T; N]` y las referencias a arrays",
+        "E0610" => "comprueba el tipo de la expresión de la izquierda",
+        "E0614" => "quita el `*`",
+        "E0618" => "escribe el nombre de una `fn` del programa",
+        "E0762" => "un carácter se escribe `'a'`; para texto usa comillas dobles",
+        "ICE" => "avísanos con el programa que lo provoca",
+        "L0001" => "bórralo; a veces se cuela al copiar texto de otro sitio",
+        "L0002" => "usa un nombre más corto",
+        "L0006" => "usa un valor que quepa en el tipo",
+        "P0001" => "revisa si antes falta un `;`, una coma, un operador o un paréntesis",
+        "P0003" => "pon `#[derive(Clone, Copy)]` justo encima de un `struct` o de un `enum`",
+        "P0005" => "por ejemplo, `const N: i32 = 8;`",
+        "P0006" => "añade la `}` que falta",
+        "S0001" => "agrupa funciones parecidas en una sola con un parámetro más",
+        "S0002" => "añade al menos una variante",
+        "S0003" => "usa `i32`, `u32`, `bool`, un array, un `struct` o un `enum`",
+        "S0004" => "usa una longitud de 1 o más",
+        "S0007" => "usa `_` y, dentro de la rama, la variable original",
+        "T0004" => "reduce el programa: suele deberse a mucho código repetido",
+        _ => "Mini-Rust es un subconjunto de Rust: consulta la referencia del lenguaje en el README",
     }
 }
 
@@ -170,6 +228,8 @@ fn render_one(out: &mut String, d: &Diagnostic, lines: &[&str], file: &str) {
     let _ = writeln!(out, "{blank}--> {file}:{}:{}", d.span.line, d.span.col);
     let _ = writeln!(out, "{blank} |");
     let mut previous = 0;
+    // Primera columna visible: en las líneas muy largas, un poco antes de la marca.
+    let mut from = 0;
     for (i, m) in marks.iter().enumerate() {
         let (line, col, len, main, text) = *m;
         if line != previous {
@@ -177,13 +237,21 @@ fn render_one(out: &mut String, d: &Diagnostic, lines: &[&str], file: &str) {
                 out.push_str("...\n");
             }
             let src = lines.get(line as usize - 1).copied().unwrap_or("");
-            let shown = window(src, 0, MAX_WIDTH);
+            let first = marks.iter().filter(|m| m.0 == line).map(|m| m.1).min();
+            let first = first.unwrap_or(1) as usize;
+            from = if first + 20 > MAX_WIDTH {
+                first - 40
+            } else {
+                0
+            };
+            let shown = window(src, from, MAX_WIDTH);
             let _ = writeln!(out, "{line:>pad$} | {shown}");
         }
         previous = line;
-        let col = col.max(1) as usize;
+        // La elipsis inicial ocupa una columna.
+        let col = (col.max(1) as usize).saturating_sub(from) + (from > 0) as usize;
         if col > MAX_WIDTH {
-            let _ = writeln!(out, "{blank} | (columna {col}) {text}");
+            let _ = writeln!(out, "{blank} | (columna {}) {text}", m.1);
             continue;
         }
         let len = len.min(MAX_WIDTH + 1 - col).max(1);
@@ -204,11 +272,13 @@ fn render_one(out: &mut String, d: &Diagnostic, lines: &[&str], file: &str) {
 /// Parte visible de una línea; las tabulaciones ocupan una columna para no descuadrar.
 fn window(src: &str, from: usize, width: usize) -> String {
     let mut chars = src.chars().skip(from);
-    let mut text: String = chars
-        .by_ref()
-        .take(width)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let mut text = String::from(if from > 0 { "…" } else { "" });
+    text.extend(
+        chars
+            .by_ref()
+            .take(width)
+            .map(|c| if c.is_control() { ' ' } else { c }),
+    );
     if chars.next().is_some() {
         text.push('…');
     }

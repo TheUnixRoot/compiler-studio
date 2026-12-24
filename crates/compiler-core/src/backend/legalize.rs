@@ -170,7 +170,10 @@ pub(super) fn no_room(span: crate::span::Span) -> Diagnostic {
         span,
         "los datos no caben en la memoria del soft-core",
     )
-    .label("las variables de este programa necesitan más de 252 palabras de `dmem`")
+    .label(
+        "`dmem` tiene 60 palabras antes de la ventana de E/S (0xF0-0xFF) y 192 después, \
+         y cada array va en un solo tramo",
+    )
     .hint("reduce los arrays o compila para RV32IM, que tiene 1 MiB de pila")
 }
 

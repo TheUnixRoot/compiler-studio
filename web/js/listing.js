@@ -95,8 +95,8 @@ export function copyOutput(r) {
   if (!r?.ok) return toast("No hay nada que copiar: corrige antes los errores");
   const where = {
     rv32im: "pégalo en el editor de rv32-studio y ejecútalo",
-    "mini-mips": "en fpga-studio, abre el ejemplo 05 (Mini-MIPS32) y pégalo como programa",
-    "mini-arm": "en fpga-studio, abre el ejemplo 06 (Mini-ARM32) y pégalo como programa",
+    "mini-mips": "en fpga-studio, ejemplo 05 (Mini-MIPS32), pestaña «Programa BRAM»",
+    "mini-arm": "en fpga-studio, ejemplo 06 (Mini-ARM32), pestaña «Programa BRAM»",
   }[r.target];
   copy(r.assembly, `Ensamblador copiado: ${where}`);
 }
