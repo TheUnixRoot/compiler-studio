@@ -23,37 +23,25 @@ const MAX_DOUBLES: u32 = 8;
 const MAX_HORNER: u32 = 12;
 
 /// Reparto de `dmem`: 256 palabras menos la ventana de E/S.
-#[derive(Clone, Debug)]
-pub struct Dmem {
-    /// Primera palabra libre a cada lado de la ventana.
-    low: u32,
-    high: u32,
-}
+#[derive(Clone, Default)]
+pub struct Dmem(Layout);
 
 const IO_FIRST: u32 = *SOFT_IO.start() / 4;
 const IO_END: u32 = (*SOFT_IO.end() + 1) / 4;
 const DMEM_WORDS: u32 = 256;
 
 impl Dmem {
-    fn new() -> Self {
-        Dmem {
-            low: 0,
-            high: IO_END,
-        }
-    }
-    /// Dirección en bytes de `words` palabras seguidas.
-    pub fn alloc(&mut self, words: u32) -> Option<u32> {
-        for (next, end) in [(&mut self.low, IO_FIRST), (&mut self.high, DMEM_WORDS)] {
-            if words <= end - *next {
-                let at = *next;
-                *next += words;
-                return Some(4 * at);
-            }
-        }
-        None
+    /// Dirección en bytes de `words` palabras seguidas durante `life`.
+    pub fn alloc(&mut self, words: u32, life: (u32, u32)) -> Option<u32> {
+        let mut place = |space| self.0.place(words, life, space);
+        let at = place(0..IO_FIRST).or_else(|| place(IO_END..DMEM_WORDS))?;
+        Some(4 * at)
     }
     pub fn used(&self) -> u32 {
-        self.low + self.high - IO_END
+        self.0.used()
+    }
+    pub fn free(&self) -> u32 {
+        DMEM_WORDS - (IO_END - IO_FIRST) - self.used()
     }
 }
 
@@ -90,21 +78,23 @@ pub fn legalize(
     } else {
         vec![Some(Ranges::default()); src.blocks.len()]
     };
-    let mut dmem = Dmem::new();
+    let mut dmem = Dmem::default();
     let mut slots = HashMap::new();
     let mut globals = HashMap::new();
     for i in src.insts() {
-        let (at, words) = match i.inst.addr().map(|a| a.base) {
+        let (at, words, life) = match i.inst.addr().map(|a| a.base) {
             Some(Base::Slot(s)) if !slots.contains_key(&s) => {
-                (slots.entry(s).or_insert(0), src.slots[s].words)
+                let Slot { words, life, .. } = src.slots[s];
+                (slots.entry(s).or_insert(0), words, life)
             }
             Some(Base::Global(g)) if !globals.contains_key(&g) => (
                 globals.entry(g).or_insert(0),
                 m.globals[g].words.len() as u32,
+                FOREVER,
             ),
             _ => continue,
         };
-        match dmem.alloc(words) {
+        match dmem.alloc(words, life) {
             Some(a) => *at = a,
             None => return Err(vec![no_room(main_span)]),
         }
@@ -164,7 +154,7 @@ pub fn legalize(
     }
 }
 
-pub(super) fn no_room(span: crate::span::Span) -> Diagnostic {
+fn no_room(span: crate::span::Span) -> Diagnostic {
     Diagnostic::error(
         "T0002",
         span,

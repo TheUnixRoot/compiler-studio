@@ -1,13 +1,14 @@
 //! Parte común de Mini-MIPS32 y Mini-ARM32: comprobaciones, asignación y ensamblado.
 
-use super::legalize::{hoist_constants, legalize, no_room, no_strings, Dmem};
+use super::legalize::{hoist_constants, legalize, no_strings, Dmem};
 use super::{mini_arm, mini_mips, Asm, CodeStats, CompiledOutput, TargetArch};
 use super::{IMEM_SMALL, IMEM_WORDS};
 use crate::devices::PrintKind;
 use crate::diag::Diagnostic;
 use crate::ir::*;
-use crate::opt::{self, find_recursion};
+use crate::opt::{self, find_recursion, in_tail_position};
 use crate::regalloc::{allocate, Allocation, Loc, Request};
+use crate::span::Span;
 use crate::tast::{Intrinsic, TProgram};
 use std::collections::HashMap;
 
@@ -56,16 +57,23 @@ impl Code {
             l.print = Some(kind);
         }
     }
-    fn resolve(&mut self) {
+    /// Rellena los saltos. `false` si alguno no alcanza su destino.
+    fn resolve(&mut self) -> bool {
         for (at, fix, label) in &self.fixes {
             let to = self.labels.get(label).copied().unwrap_or(*at) as i64;
             let at = *at as i64;
-            self.words[at as usize] |= match fix {
-                Fix::Mips16 => (to - at - 1) as u32 & 0xFFFF,
-                Fix::Mips26 => to as u32 & 0x03FF_FFFF,
-                Fix::Arm24 => (to - at - 2) as u32 & 0x00FF_FFFF,
+            let (field, bits) = match fix {
+                Fix::Mips16 => (to - at - 1, 16),
+                Fix::Mips26 => (to, 27),
+                Fix::Arm24 => (to - at - 2, 24),
             };
+            let limit = 1i64 << (bits - 1);
+            if !(-limit..limit).contains(&field) {
+                return false;
+            }
+            self.words[at as usize] |= field as u32 & ((1u32 << bits) - 1);
         }
+        true
     }
 }
 
@@ -101,7 +109,7 @@ pub(super) fn generate(
     let mips = target == TargetArch::MiniMips;
     let main_span = p.fns[p.main].span;
     check_structure(m, p)?;
-    let (mut f, mut dmem) = legalize(m, p, mips, level)?;
+    let (mut f, dmem) = legalize(m, p, mips, level)?;
     if level > 0 {
         opt::tidy(&mut f);
     } else {
@@ -109,18 +117,14 @@ pub(super) fn generate(
     }
     // Llevar las constantes a la entrada puede agotar los registros y, con ellos, `dmem`:
     // en ese caso se construyen donde se usan.
-    let mut plain = f.clone();
-    let before = dmem.clone();
+    let plain = f.clone();
     hoist_constants(&mut f, mips, level);
-    let mut fit = place(&mut f, &mut dmem, mips);
-    if fit.is_none() {
-        dmem = before;
-        fit = place(&mut plain, &mut dmem, mips);
+    let fit = place(&mut f, &dmem, mips).or_else(|_| {
         f = plain;
-    }
-    let Some((alloc, spills)) = fit else {
-        return Err(vec![no_room(main_span)]);
-    };
+        place(&mut f, &dmem, mips)
+    });
+    let (alloc, spills, dmem) =
+        fit.map_err(|needed| vec![no_registers(main_span, needed, dmem.free())])?;
     let returns = f.returns;
     let spilled = alloc.spills;
     let homes = Homes { alloc, spills };
@@ -129,23 +133,24 @@ pub(super) fn generate(
     } else {
         mini_arm::emit(&f, &homes)
     };
-    code.resolve();
     let used = code.used;
     let words = code.words.len();
+    let too_big = format!("el programa ocupa {words} palabras y la BRAM solo tiene {IMEM_WORDS}");
+    if !code.resolve() {
+        return Err(vec![Diagnostic::error("T0004", main_span, too_big)
+            .label("un salto `beq` alcanza 32 767 instrucciones y alguno queda más lejos")
+            .hint("simplifica el programa o usa RV32IM")]);
+    }
     let mut diagnostics = Vec::new();
     if words > IMEM_WORDS {
         diagnostics.push(
-            Diagnostic::warning(
-                "T0004",
-                main_span,
-                format!("el programa ocupa {words} palabras y la BRAM solo tiene {IMEM_WORDS}"),
-            )
-            .label("no cabe en el soft-core")
-            .hint(if level < 2 {
-                "prueba con -O2, simplifica el programa o usa RV32IM"
-            } else {
-                "simplifica el programa o usa RV32IM"
-            }),
+            Diagnostic::warning("T0004", main_span, too_big)
+                .label("no cabe en el soft-core")
+                .hint(if level < 2 {
+                    "prueba con -O2, simplifica el programa o usa RV32IM"
+                } else {
+                    "simplifica el programa o usa RV32IM"
+                }),
         );
     }
     let names: Vec<String> = (0..32u8)
@@ -179,8 +184,20 @@ pub(super) fn generate(
     })
 }
 
-/// Reparte registros y reserva una palabra por derrame. `None` si no caben.
-fn place(f: &mut Func, dmem: &mut Dmem, mips: bool) -> Option<(Allocation, Vec<u32>)> {
+fn no_registers(span: Span, needed: u32, free: u32) -> Diagnostic {
+    Diagnostic::error(
+        "T0002",
+        span,
+        "el programa maneja demasiados valores a la vez para el soft-core",
+    )
+    .label(format!(
+        "{needed} valores no caben en los registros y en `dmem` quedan {free} palabras libres"
+    ))
+    .hint("reduce las variables que se usan a la vez o compila para RV32IM")
+}
+
+/// Reparte registros y reserva una palabra por derrame. Si no caben, cuántas harían falta.
+fn place(f: &mut Func, dmem: &Dmem, mips: bool) -> Result<(Allocation, Vec<u32>, Dmem), u32> {
     opt::reorder(f);
     let result = if mips { 2 } else { 0 };
     let hints: Vec<(Reg, u8)> = f
@@ -202,8 +219,10 @@ fn place(f: &mut Func, dmem: &mut Dmem, mips: bool) -> Option<(Allocation, Vec<u
         clobbers: &|_| 0,
         hints: &hints,
     });
-    let spills: Option<Vec<u32>> = (0..alloc.spills.max(1)).map(|_| dmem.alloc(1)).collect();
-    Some((alloc, spills?))
+    let mut dmem = dmem.clone();
+    let needed = alloc.spills.max(1);
+    let spills: Option<Vec<u32>> = (0..needed).map(|_| dmem.alloc(1, FOREVER)).collect();
+    Ok((alloc, spills.ok_or(needed)?, dmem))
 }
 
 fn header(target: TargetArch, words: usize) -> Vec<super::AsmLine> {
@@ -231,10 +250,24 @@ fn check_structure(m: &Module, p: &TProgram) -> Result<(), Vec<Diagnostic>> {
     if let Some(r) = find_recursion(m) {
         let (caller, callee) = (&m.fns[r.caller].name, &m.fns[r.callee].name);
         let id = p.fns.iter().position(|f| f.name == *callee).unwrap_or(0);
-        let who = if caller == callee {
-            format!("`{callee}` se llama a sí misma y la llamada no está en posición de cola")
-        } else {
+        let who = if caller != callee {
             format!("`{caller}` y `{callee}` se llaman mutuamente")
+        } else if in_tail_position(&m.fns[r.caller], r.callee, r.line) {
+            let title = format!(
+                "recursión no soportada en los soft-cores: `{callee}` se llama a sí misma con un \
+                 array, un struct o una referencia a una variable local"
+            );
+            return Err(vec![Diagnostic::error(
+                "T0001",
+                p.call_on_line(id, r.line),
+                title,
+            )
+            .label("está en posición de cola, pero ese dato vive en la vuelta anterior")
+            .hint(
+                "pasa los elementos como parámetros escalares, usa un bucle o compila para RV32IM",
+            )]);
+        } else {
+            format!("`{callee}` se llama a sí misma y la llamada no está en posición de cola")
         };
         return Err(vec![Diagnostic::error(
             "T0001",

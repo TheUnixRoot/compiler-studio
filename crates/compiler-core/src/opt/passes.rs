@@ -27,16 +27,25 @@ fn copies_step(c: &mut Copies, i: &Inst) {
     }
 }
 
-/// Copias que se cumplen a la entrada de cada bloque, llegue por donde llegue.
+/// Copias que se propagan como mucho en un análisis.
+const MAX_COPIES: usize = 1_000_000;
+
+/// Copias que se cumplen a la entrada de cada bloque, llegue por donde llegue. Si la función tiene
+/// demasiadas variables y bloques, no se da ninguna por cierta.
 fn available_copies(f: &Func) -> Vec<Copies> {
     let live = liveness(f);
     let mut at: Vec<Option<Copies>> = vec![None; f.blocks.len()];
     at[0] = Some(Copies::new());
     let mut queue: VecDeque<BlockId> = f.rpo().into();
     let mut queued = vec![true; f.blocks.len()];
+    let mut spent = 0;
     while let Some(b) = queue.pop_front() {
         queued[b] = false;
         let Some(mut c) = at[b].clone() else { continue };
+        spent += c.len();
+        if spent > MAX_COPIES {
+            return vec![Copies::new(); f.blocks.len()];
+        }
         for i in &f.blocks[b].insts {
             copies_step(&mut c, &i.inst);
         }
@@ -594,12 +603,14 @@ impl Key {
 const MAX_MEMORY: usize = 256;
 
 /// Expresiones disponibles y dónde está su valor.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Table {
     values: HashMap<Key, Operand>,
     memory: HashMap<Key, Operand>,
     /// Entradas en las que interviene cada registro; puede contener alguna ya olvidada.
     users: HashMap<Reg, Vec<Key>>,
+    /// Lo que había antes de cada cambio, para volver al estado de un bloque anterior.
+    undo: Vec<(Key, Option<Operand>)>,
 }
 
 impl Table {
@@ -612,20 +623,49 @@ impl Table {
     fn get(&mut self, k: &Key) -> Option<Operand> {
         self.map(k).get(k).copied()
     }
-    fn insert(&mut self, k: Key, v: Operand) {
-        if self.memory.len() >= MAX_MEMORY {
-            self.memory.clear();
-        }
+    fn set(&mut self, k: Key, v: Operand) -> Option<Operand> {
         for r in k.regs().into_iter().chain([v.reg()]).flatten() {
             self.users.entry(r).or_default().push(k);
         }
-        self.map(&k).insert(k, v);
+        self.map(&k).insert(k, v)
+    }
+    fn insert(&mut self, k: Key, v: Operand) {
+        if self.memory.len() >= MAX_MEMORY {
+            self.forget_memory(|_| true);
+        }
+        let old = self.set(k, v);
+        self.undo.push((k, old));
     }
     fn forget_reg(&mut self, r: Reg) {
         for k in self.users.remove(&r).unwrap_or_default() {
             let mentions = k.regs().contains(&Some(r));
             if mentions || self.get(&k) == Some(Operand::Reg(r)) {
-                self.map(&k).remove(&k);
+                let old = self.map(&k).remove(&k);
+                self.undo.extend(old.map(|v| (k, Some(v))));
+            }
+        }
+    }
+    fn forget_memory(&mut self, lost: impl Fn(&Addr) -> bool) {
+        let undo = &mut self.undo;
+        self.memory.retain(|k, v| {
+            let lost = matches!(k, Key::Mem(a) if lost(a));
+            if lost {
+                undo.push((*k, Some(*v)));
+            }
+            !lost
+        });
+    }
+    /// Deshace los cambios posteriores a `mark`.
+    fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            match self.undo.pop() {
+                Some((k, Some(v))) => {
+                    self.set(k, v);
+                }
+                Some((k, None)) => {
+                    self.map(&k).remove(&k);
+                }
+                None => break,
             }
         }
     }
@@ -633,68 +673,79 @@ impl Table {
 
 /// Olvida lo que pudo cambiar al escribir en `to` (o en cualquier sitio accesible, si es `None`).
 fn forget_memory(t: &mut Table, to: Option<Addr>, escaped: &[bool]) {
-    t.memory.retain(|k, _| {
-        let Key::Mem(a) = k else { return true };
-        match (a.base, to.map(|t| t.base)) {
-            (Base::Global(_), _) => false,
-            (Base::Slot(s), Some(Base::Slot(d))) => s != d || Some(a.off) != to.map(|t| t.off),
-            (Base::Slot(s), _) => !escaped[s],
-            (Base::Reg(r), Some(Base::Reg(d))) if r == d => Some(a.off) != to.map(|t| t.off),
-            (Base::Reg(_), Some(Base::Slot(d))) => !escaped[d],
-            (Base::Abs, Some(Base::Abs)) => Some(a.off) != to.map(|t| t.off),
-            _ => false,
-        }
+    t.forget_memory(|a| match (a.base, to.map(|t| t.base)) {
+        (Base::Global(_), _) => true,
+        (Base::Slot(s), Some(Base::Slot(d))) => s == d && Some(a.off) == to.map(|t| t.off),
+        (Base::Slot(s), _) => escaped[s],
+        (Base::Reg(r), Some(Base::Reg(d))) if r == d => Some(a.off) == to.map(|t| t.off),
+        (Base::Reg(_), Some(Base::Slot(d))) => escaped[d],
+        (Base::Abs, Some(Base::Abs)) => Some(a.off) == to.map(|t| t.off),
+        _ => true,
     });
 }
 
 pub fn cse(f: &mut Func) -> u32 {
     let escaped = escaped_slots(f);
     let preds = f.preds();
-    let mut done: Vec<Option<Table>> = vec![None; f.blocks.len()];
+    // Con un único predecesor, lo que valía a su salida sigue valiendo aquí: esos bloques forman
+    // árboles que se recorren con una sola tabla, deshaciendo lo de cada rama al dejarla.
+    let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); f.blocks.len()];
     let mut n = 0;
+    let mut roots = Vec::new();
     for b in f.rpo() {
-        // Con un único predecesor, lo que valía a su salida sigue valiendo aquí.
-        let mut t = match preds[b][..] {
-            [p] => done[p].clone().unwrap_or_default(),
-            _ => Table::default(),
-        };
-        for x in &mut f.blocks[b].insts {
-            let key = match &x.inst {
-                Inst::Bin { op, a, b, .. } => Some(Key::Bin(*op, *a, *b)),
-                // Volver a sumar a `sp` cuesta menos que conservar el puntero.
-                Inst::Lea { addr, .. } if !matches!(addr.base, Base::Slot(_)) => {
-                    Some(Key::Lea(*addr))
-                }
-                Inst::Str { id, .. } => Some(Key::Str(*id)),
-                Inst::Load { addr, .. } => Some(Key::Mem(*addr)),
-                _ => None,
-            };
-            if let (Some(k), Some(dst)) = (key, x.inst.def()) {
-                if let Some(src) = t.get(&k) {
-                    x.inst = Inst::Copy { dst, src };
-                    t.forget_reg(dst);
-                    n += 1;
-                } else {
-                    t.forget_reg(dst);
-                    if !k.regs().contains(&Some(dst)) {
-                        t.insert(k, Operand::Reg(dst));
-                    }
-                }
-                continue;
-            }
-            match &x.inst {
-                Inst::Store { addr, src } => {
-                    forget_memory(&mut t, Some(*addr), &escaped);
-                    t.insert(Key::Mem(*addr), *src);
-                }
-                Inst::Call { .. } => forget_memory(&mut t, None, &escaped),
-                _ => {}
-            }
-            if let Some(d) = x.inst.def() {
-                t.forget_reg(d);
-            }
+        match preds[b][..] {
+            [p] => children[p].push(b),
+            _ => roots.push(b),
         }
-        done[b] = Some(t);
+    }
+    for root in roots {
+        let mut t = Table::default();
+        let mut todo = vec![(root, 0)];
+        while let Some((b, mark)) = todo.pop() {
+            t.rollback(mark);
+            n += cse_block(&mut f.blocks[b], &mut t, &escaped);
+            let mark = t.undo.len();
+            todo.extend(children[b].iter().map(|c| (*c, mark)));
+        }
+    }
+    n
+}
+
+fn cse_block(b: &mut Block, t: &mut Table, escaped: &[bool]) -> u32 {
+    let mut n = 0;
+    for x in &mut b.insts {
+        let key = match &x.inst {
+            Inst::Bin { op, a, b, .. } => Some(Key::Bin(*op, *a, *b)),
+            // Volver a sumar a `sp` cuesta menos que conservar el puntero.
+            Inst::Lea { addr, .. } if !matches!(addr.base, Base::Slot(_)) => Some(Key::Lea(*addr)),
+            Inst::Str { id, .. } => Some(Key::Str(*id)),
+            Inst::Load { addr, .. } => Some(Key::Mem(*addr)),
+            _ => None,
+        };
+        if let (Some(k), Some(dst)) = (key, x.inst.def()) {
+            if let Some(src) = t.get(&k) {
+                x.inst = Inst::Copy { dst, src };
+                t.forget_reg(dst);
+                n += 1;
+            } else {
+                t.forget_reg(dst);
+                if !k.regs().contains(&Some(dst)) {
+                    t.insert(k, Operand::Reg(dst));
+                }
+            }
+            continue;
+        }
+        match &x.inst {
+            Inst::Store { addr, src } => {
+                forget_memory(t, Some(*addr), escaped);
+                t.insert(Key::Mem(*addr), *src);
+            }
+            Inst::Call { .. } => forget_memory(t, None, escaped),
+            _ => {}
+        }
+        if let Some(d) = x.inst.def() {
+            t.forget_reg(d);
+        }
     }
     n
 }
@@ -792,8 +843,8 @@ pub fn dead_code(f: &mut Func) -> u32 {
         }
     }
     let live = liveness(f);
-    for (b, out) in f.blocks.iter_mut().zip(live.live_out) {
-        let mut live = out;
+    for b in &mut f.blocks {
+        let mut live = live.live_out(&b.term);
         b.term.uses(|r| live.add(r));
         let mut keep = vec![true; b.insts.len()];
         for (i, x) in b.insts.iter_mut().enumerate().rev() {
@@ -919,11 +970,14 @@ fn layout(f: &Func) -> Vec<BlockId> {
                 break;
             }
             out.push(b);
+            let free = |t: &BlockId| !placed[*t] && !matches!(f.blocks[*t].term, Term::Trap(_));
             let next = match f.blocks[b].term {
                 Term::Jump(t) => Some(t),
-                Term::Br { then, els, .. } => [then, els]
-                    .into_iter()
-                    .find(|t| !placed[*t] && !matches!(f.blocks[*t].term, Term::Trap(_))),
+                // Una rama que vuelve a la otra va en medio: `if` sin `else`.
+                Term::Br { then, els, .. } if f.blocks[els].term == Term::Jump(then) => {
+                    [els, then].into_iter().find(free)
+                }
+                Term::Br { then, els, .. } => [then, els].into_iter().find(free),
                 _ => None,
             };
             match next {

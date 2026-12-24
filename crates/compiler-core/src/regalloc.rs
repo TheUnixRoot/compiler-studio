@@ -107,7 +107,9 @@ pub fn allocate(rq: &Request) -> Allocation {
             weight[r as usize] += w;
         });
         pos += 1;
-        live.live_out[b].iter().for_each(|r| touch(r, 2 * pos - 1));
+        live.live_out(&block.term)
+            .iter()
+            .for_each(|r| touch(r, 2 * pos - 1));
     }
     let mut fixed: Vec<Vec<u8>> = vec![Vec::new(); n];
     for (r, p) in rq.hints {

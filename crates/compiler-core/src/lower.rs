@@ -137,6 +137,9 @@ struct FnCx<'a, 'p> {
     /// Puntero al resultado, si la función devuelve un agregado.
     sret: Option<Reg>,
     line: u32,
+    /// Instante actual y variables en memoria cuyo ámbito sigue abierto.
+    clock: u32,
+    open: Vec<SlotId>,
 }
 
 const ZERO: Operand = Operand::Imm(0);
@@ -249,6 +252,8 @@ impl<'a, 'p> FnCx<'a, 'p> {
             loops: Vec::new(),
             sret: None,
             line: src.span.line,
+            clock: 0,
+            open: Vec::new(),
         };
         let entry = c.block();
         c.reached[entry] = true;
@@ -288,6 +293,7 @@ impl<'a, 'p> FnCx<'a, 'p> {
             _ => None,
         };
         c.end(Term::Ret(v));
+        c.close(0);
         c.f
     }
 
@@ -356,13 +362,45 @@ impl<'a, 'p> FnCx<'a, 'p> {
         self.cx.p.types.words(t)
     }
 
+    fn tick(&mut self) -> u32 {
+        self.clock += 1;
+        self.clock
+    }
+
+    /// Variable en memoria que vive hasta el final del ámbito actual.
     fn slot(&mut self, name: Arc<str>, words: u32) -> Addr {
-        self.f.slots.push(Slot { name, words });
+        let life = (self.tick(), 0);
+        self.f.slots.push(Slot { name, words, life });
+        self.open.push(self.f.slots.len() - 1);
         Addr::new(Base::Slot(self.f.slots.len() - 1), 0)
+    }
+
+    /// Acaba el ámbito de las variables abiertas a partir de la número `from`.
+    fn close(&mut self, from: usize) {
+        let now = self.tick();
+        for s in self.open.drain(from..) {
+            self.f.slots[s].life.1 = now;
+        }
+    }
+
+    fn scoped(&mut self, body: impl FnOnce(&mut Self)) {
+        let from = self.open.len();
+        body(self);
+        self.close(from);
     }
 
     fn home(&mut self, l: LocalId) -> Home {
         if let Some(h) = self.homes[l] {
+            // El cuerpo de un brazo de `match` puede generarse varias veces.
+            if let Home::Mem(Addr {
+                base: Base::Slot(s),
+                ..
+            }) = h
+            {
+                if std::mem::take(&mut self.f.slots[s].life.1) != 0 {
+                    self.open.push(s);
+                }
+            }
             return h;
         }
         let info = &self.src.locals[l];
@@ -682,23 +720,29 @@ impl<'a, 'p> FnCx<'a, 'p> {
     }
 
     fn tblock(&mut self, b: &'p TBlock, dest: Dest) {
-        for s in &b.stmts {
-            match s {
-                TStmt::Let(l, e) => self.init(*l, e),
-                TStmt::Expr(e) => self.expr(e, Dest::Discard),
+        self.scoped(|c| {
+            for s in &b.stmts {
+                match s {
+                    TStmt::Let(l, e) => c.init(*l, e),
+                    TStmt::Expr(e) => c.scoped(|c| c.expr(e, Dest::Discard)),
+                }
             }
-        }
-        if let Some(e) = &b.tail {
-            self.expr(e, dest);
-        }
+            if let Some(e) = &b.tail {
+                c.expr(e, dest);
+            }
+        });
     }
 
     fn init(&mut self, l: LocalId, e: &'p TExpr) {
         if self.words(&self.src.locals[l].ty) == 0 {
             return self.expr(e, Dest::Discard);
         }
-        let h = self.home(l);
-        self.expr(e, Self::home_dest(h));
+        let h = Self::home_dest(self.home(l));
+        match &e.kind {
+            // `let r = &valor;` alarga la vida del temporal hasta el final del bloque.
+            TExprKind::Ref(..) => self.expr(e, h),
+            _ => self.scoped(|c| c.expr(e, h)),
+        }
     }
 
     /// Evalúa `e` y deja su valor en `dest`. Escribir el destino es siempre lo último que hace con
@@ -739,7 +783,7 @@ impl<'a, 'p> FnCx<'a, 'p> {
                 }
                 self.start(end);
             }
-            TExprKind::Assign(p, v) => self.assign(p, v),
+            TExprKind::Assign(p, v) => self.scoped(|c| c.assign(p, v)),
             TExprKind::AssignOp(op, p, v) => {
                 let mut y = self.scalar(v);
                 if y.reg().is_some() && !simple_place(p) {
@@ -751,7 +795,7 @@ impl<'a, 'p> FnCx<'a, 'p> {
                 let r = self.arith(*op, p.ty != Ty::U32, x, y);
                 self.write_loc(loc, r);
             }
-            TExprKind::Call(f, args) => self.call(e, *f, args, dest),
+            TExprKind::Call(f, args) => self.scoped(|c| c.call(e, *f, args, dest)),
             TExprKind::Intrinsic(i, args) => {
                 let mut ops = Vec::new();
                 for (n, a) in args.iter().enumerate() {
@@ -967,7 +1011,13 @@ impl<'a, 'p> FnCx<'a, 'p> {
         } else {
             None
         };
-        self.emit(Inst::Call { dst, f, args: ops });
+        let at = self.tick();
+        self.emit(Inst::Call {
+            dst,
+            f,
+            args: ops,
+            at,
+        });
         if let Some(r) = dst {
             self.put(dest, Operand::Reg(r));
         }

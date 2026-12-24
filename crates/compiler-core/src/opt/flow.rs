@@ -1,84 +1,103 @@
 //! Análisis de flujo que comparten los pases y el asignador de registros.
 
 use crate::ir::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
-/// Conjunto de registros.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RegSet(Vec<u64>);
+/// Conjunto de registros: palabras de 64 bits con su posición, por orden y sin las vacías. Con miles
+/// de bloques y registros, un mapa de bits completo por bloque ocuparía gigabytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegSet(Vec<(u32, u64)>);
 
 impl RegSet {
-    pub fn new(n: usize) -> Self {
-        RegSet(vec![0; n.div_ceil(64)])
+    fn find(&self, r: Reg) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&(r / 64), |w| w.0)
     }
     pub fn has(&self, r: Reg) -> bool {
-        self.0[r as usize / 64] >> (r % 64) & 1 == 1
+        self.find(r).is_ok_and(|i| self.0[i].1 >> (r % 64) & 1 == 1)
     }
     pub fn add(&mut self, r: Reg) {
-        self.0[r as usize / 64] |= 1 << (r % 64);
+        match self.find(r) {
+            Ok(i) => self.0[i].1 |= 1 << (r % 64),
+            Err(i) => self.0.insert(i, (r / 64, 1 << (r % 64))),
+        }
     }
     pub fn remove(&mut self, r: Reg) {
-        self.0[r as usize / 64] &= !(1 << (r % 64));
-    }
-    /// Une `other`. Devuelve si ha cambiado algo.
-    pub fn union(&mut self, other: &RegSet) -> bool {
-        let mut changed = false;
-        for (a, b) in self.0.iter_mut().zip(&other.0) {
-            changed |= *b & !*a != 0;
-            *a |= b;
+        if let Ok(i) = self.find(r) {
+            self.0[i].1 &= !(1 << (r % 64));
+            if self.0[i].1 == 0 {
+                self.0.remove(i);
+            }
         }
-        changed
+    }
+    /// Une `other`.
+    pub fn union(&mut self, other: &RegSet) {
+        if self.0.is_empty() {
+            return self.0.clone_from(&other.0);
+        }
+        let mut new = Vec::new();
+        let mut i = 0;
+        for &(at, bits) in &other.0 {
+            while self.0.get(i).is_some_and(|w| w.0 < at) {
+                i += 1;
+            }
+            match self.0.get_mut(i) {
+                Some(w) if w.0 == at => w.1 |= bits,
+                _ => new.push((at, bits)),
+            }
+        }
+        if !new.is_empty() {
+            self.0.append(&mut new);
+            self.0.sort_unstable_by_key(|w| w.0);
+        }
     }
     pub fn iter(&self) -> impl Iterator<Item = Reg> + '_ {
-        self.0.iter().enumerate().flat_map(|(i, w)| {
-            let mut w = *w;
+        self.0.iter().flat_map(|&(at, mut w)| {
             std::iter::from_fn(move || {
                 if w == 0 {
                     return None;
                 }
                 let bit = w.trailing_zeros();
                 w &= w - 1;
-                Some(i as u32 * 64 + bit)
+                Some(at * 64 + bit)
             })
         })
     }
 }
 
-/// Registros vivos a la entrada y a la salida de cada bloque.
+/// Registros vivos a la entrada de cada bloque.
 pub struct Liveness {
     pub live_in: Vec<RegSet>,
-    pub live_out: Vec<RegSet>,
 }
 
-/// Actualiza `live` al recorrer `b` de abajo arriba.
-pub fn live_through(b: &Block, live: &mut RegSet) {
-    b.term.uses(|r| live.add(r));
-    for i in b.insts.iter().rev() {
-        if let Some(d) = i.inst.def() {
-            live.remove(d);
-        }
-        i.inst.uses(|r| live.add(r));
+impl Liveness {
+    /// Registros vivos a la salida de un bloque que termina en `t`.
+    pub fn live_out(&self, t: &Term) -> RegSet {
+        let mut out = RegSet::default();
+        t.succs().for_each(|s| out.union(&self.live_in[s]));
+        out
     }
 }
 
 pub fn liveness(f: &Func) -> Liveness {
-    let n = f.regs.len();
     let mut l = Liveness {
-        live_in: vec![RegSet::new(n); f.blocks.len()],
-        live_out: vec![RegSet::new(n); f.blocks.len()],
+        live_in: vec![RegSet::default(); f.blocks.len()],
     };
     let preds = f.preds();
     let mut queue: VecDeque<BlockId> = f.rpo().into_iter().rev().collect();
     let mut queued = vec![true; f.blocks.len()];
     while let Some(b) = queue.pop_front() {
         queued[b] = false;
-        for s in f.blocks[b].term.succs() {
-            let (out, inn) = (&mut l.live_out[b], &l.live_in[s]);
-            out.union(inn);
+        let block = &f.blocks[b];
+        let mut live = l.live_out(&block.term);
+        block.term.uses(|r| live.add(r));
+        for i in block.insts.iter().rev() {
+            if let Some(d) = i.inst.def() {
+                live.remove(d);
+            }
+            i.inst.uses(|r| live.add(r));
         }
-        let mut live = l.live_out[b].clone();
-        live_through(&f.blocks[b], &mut live);
-        if l.live_in[b].union(&live) {
+        if l.live_in[b] != live {
+            l.live_in[b] = live;
             for &p in &preds[b] {
                 if !std::mem::replace(&mut queued[p], true) {
                     queue.push_back(p);
@@ -157,22 +176,28 @@ impl Range {
     }
 }
 
-/// Rangos conocidos; los que faltan son `Range::FULL`.
+/// Rangos conocidos, por orden de registro; los que faltan son `Range::FULL`.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Ranges(BTreeMap<Reg, Range>);
+pub struct Ranges(Vec<(Reg, Range)>);
 
 impl Ranges {
     pub fn get(&self, o: Operand) -> Range {
         match o {
             Operand::Imm(v) => Range::just(v),
-            Operand::Reg(r) => self.0.get(&r).copied().unwrap_or(Range::FULL),
+            Operand::Reg(r) => self.find(r).map_or(Range::FULL, |i| self.0[i].1),
         }
     }
+    fn find(&self, r: Reg) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&r, |x| x.0)
+    }
     fn set(&mut self, r: Reg, v: Range) {
-        if v == Range::FULL {
-            self.0.remove(&r);
-        } else {
-            self.0.insert(r, v);
+        match self.find(r) {
+            Ok(i) if v == Range::FULL => {
+                self.0.remove(i);
+            }
+            Ok(i) => self.0[i].1 = v,
+            Err(_) if v == Range::FULL => {}
+            Err(i) => self.0.insert(i, (r, v)),
         }
     }
     /// ¿`a - b` cabe siempre en `i32`?
@@ -359,7 +384,7 @@ impl Ranges {
             Inst::Bounds { idx, len } => self.limit(*idx, 0, *len as i64 - 1),
             _ => {
                 if let Some(d) = i.def() {
-                    self.0.remove(&d);
+                    self.set(d, Range::FULL);
                 }
             }
         }
@@ -368,8 +393,10 @@ impl Ranges {
     /// Une `other`; `widen` elige hasta dónde ensanchar los extremos que crecen.
     fn join(&mut self, other: &Ranges, widen: &dyn Fn(Range, Range) -> Range) -> bool {
         let mut changed = false;
-        self.0.retain(|r, v| {
-            let new = match other.0.get(r) {
+        let mut rest = other.0.iter().peekable();
+        self.0.retain_mut(|(r, v)| {
+            while rest.next_if(|o| o.0 < *r).is_some() {}
+            let new = match rest.next_if(|o| o.0 == *r).map(|o| o.1) {
                 Some(o) if o.lo >= v.lo && o.hi <= v.hi => return true,
                 Some(o) => widen(
                     *v,
@@ -388,7 +415,11 @@ impl Ranges {
     }
 }
 
-/// Estado a la entrada de cada bloque; `None` si no se llega nunca.
+/// Rangos que se propagan como mucho en un análisis.
+const MAX_RANGES: usize = 4_000_000;
+
+/// Estado a la entrada de cada bloque; `None` si no se llega nunca. Si la función tiene demasiadas
+/// variables y bloques, no se sabe nada de ninguno.
 pub fn ranges(f: &Func) -> Vec<Option<Ranges>> {
     let live = liveness(f);
     // Los extremos crecen hasta la siguiente constante del programa y, si insisten, sin límite.
@@ -422,6 +453,7 @@ pub fn ranges(f: &Func) -> Vec<Option<Ranges>> {
         rank[*b] = i;
     }
     let mut work: std::collections::BTreeSet<usize> = [0].into();
+    let mut spent = 0;
     while let Some(i) = work.pop_first() {
         let b = order[i];
         visits[b] += 1;
@@ -431,8 +463,12 @@ pub fn ranges(f: &Func) -> Vec<Option<Ranges>> {
         for i in &f.blocks[b].insts {
             s.step(&i.inst);
         }
-        for (t, mut out) in edges(&f.blocks[b].term, &s) {
-            out.0.retain(|r, _| live.live_in[t].has(*r));
+        for (t, mut out) in edges(&f.blocks[b].term, s) {
+            spent += out.0.len();
+            if spent > MAX_RANGES {
+                return vec![Some(Ranges::default()); f.blocks.len()];
+            }
+            out.0.retain(|(r, _)| live.live_in[t].has(*r));
             let n = visits[t];
             let widen = |old: Range, new: Range| {
                 if n < 3 {
@@ -469,9 +505,9 @@ pub fn ranges(f: &Func) -> Vec<Option<Ranges>> {
 }
 
 /// Estado que llega a cada sucesor. Los caminos imposibles no aparecen.
-fn edges(term: &Term, s: &Ranges) -> Vec<(BlockId, Ranges)> {
+fn edges(term: &Term, s: Ranges) -> Vec<(BlockId, Ranges)> {
     match *term {
-        Term::Jump(t) => vec![(t, s.clone())],
+        Term::Jump(t) => vec![(t, s)],
         Term::Br {
             cond,
             a,
