@@ -267,3 +267,23 @@ fn coma_que_falta_entre_campos() {
     let shown = only("struct P { x: i32\nfn main() {}", "P0001", 2, 1);
     assert!(shown.contains("se esperaba `}`"), "{shown}");
 }
+
+#[test]
+fn menor_que_tras_una_conversion_necesita_parentesis() {
+    let shown = only(
+        &main_with("let x = 3; if x as u32 < 4 { 1 } else { 0 }"),
+        "P0004",
+        1,
+        43,
+    );
+    assert!(shown.contains("`(x as u32) < y`"), "{shown}");
+    only(
+        &main_with("let x = 3; (x as u32 << 2) as i32"),
+        "P0004",
+        1,
+        41,
+    );
+    let body =
+        "let x = 3; ((x as u32) < 4 && x as u32 <= 3 && x as i32 > 2 && x as u32 >> 1 == 1) as i32";
+    assert_eq!(ret(&main_with(body)), 1);
+}

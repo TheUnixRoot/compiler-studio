@@ -343,6 +343,10 @@ impl<'p> Interp<'p> {
             TExprKind::Str(s) => Value::Str(s.clone()),
             TExprKind::Unit => Value::Unit,
             TExprKind::Read(p) => self.read(p)?,
+            TExprKind::Discard(p) => {
+                self.locate(p)?;
+                Value::Unit
+            }
             TExprKind::Unary(op, a) => Value::Int(fold_unary(*op, self.int(a)?)),
             TExprKind::Binary(op, a, b) => {
                 let (x, y) = (self.int(a)?, self.int(b)?);

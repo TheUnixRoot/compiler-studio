@@ -16,7 +16,7 @@ use crate::diag::{Diagnostic, Diagnostics};
 use crate::span::Span;
 use crate::tast::*;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 /// Trabajo máximo, en entradas del estado recorridas: acota los bucles anidados, que se analizan
@@ -25,6 +25,9 @@ const BUDGET: u32 = 400_000_000;
 /// Lo que cuestan, en la misma unidad, visitar un nodo y copiar o buscar una entrada.
 const NODE_COST: usize = 30;
 const ENTRY_COST: usize = 20;
+/// Préstamos activos a la vez. Cada bifurcación anidada puede guardar su propia copia del estado,
+/// así que este límite es el que acota la memoria.
+const MAX_LOANS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,6 +130,14 @@ struct State {
     loans: Rc<BTreeMap<LoanKey, Span>>,
 }
 
+/// Descuenta lo que cuesta recorrer `s`. Un estado demasiado grande agota el presupuesto.
+fn charge(budget: &mut u32, s: &State) {
+    if s.loans.len() > MAX_LOANS {
+        *budget = 0;
+    }
+    spend(budget, s.moved.len() + s.loans.len());
+}
+
 /// Mapa listo para modificarse. Si estaba compartido, la copia se descuenta de `budget`.
 fn own<'m, K: Ord + Clone, V: Clone>(
     map: &'m mut Rc<BTreeMap<K, V>>,
@@ -166,6 +177,7 @@ fn absorb<K: Ord + Clone, V: Clone>(
 
 /// Cambia el nivel de los movimientos marcados con `from`.
 fn relabel(moved: &mut Rc<BTreeMap<MoveKey, Moved>>, from: u32, to: u32, budget: &mut u32) {
+    spend(budget, moved.len());
     if moved.values().any(|m| m.lap == from) {
         for m in own(moved, budget).values_mut().filter(|m| m.lap == from) {
             m.lap = to;
@@ -186,6 +198,8 @@ struct Origin {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Access {
+    /// Pasar por un lugar sin leerlo: basta con que no se haya movido.
+    Reach,
     Read,
     Write,
     Move,
@@ -305,7 +319,7 @@ impl<'a> Checker<'a> {
             self.diags.push(
                 Diagnostic::error("S0008", f.span, "función demasiado compleja")
                     .label("el comprobador de préstamos ha agotado su límite")
-                    .hint("reduce el anidamiento de bucles o divide la función"),
+                    .hint("reduce el anidamiento de bucles, usa menos referencias o divide la función"),
             );
             return;
         }
@@ -427,9 +441,20 @@ impl<'a> Checker<'a> {
         self.forget(l);
     }
 
+    /// Se va a recorrer el estado: lo descuenta. Sin presupuesto se deja de analizar, como en el
+    /// código inalcanzable, para no seguir trabajando hasta el final de la función.
+    fn scan(&mut self) {
+        if let Some(s) = &self.state {
+            charge(self.budget, s);
+        }
+        if *self.budget == 0 {
+            self.state = None;
+        }
+    }
+
     fn forget(&mut self, l: LocalId) {
+        self.scan();
         let Some(s) = &mut self.state else { return };
-        spend(self.budget, s.moved.len() + s.loans.len());
         let ended = |k: &LoanKey| k.owner == l || k.holder == Holder::Var(l);
         if s.moved.keys().any(|(o, _)| *o == l) {
             own(&mut s.moved, self.budget).retain(|(o, _), _| *o != l);
@@ -441,10 +466,9 @@ impl<'a> Checker<'a> {
 
     /// El temporal de un lugar tiene un solo uso: cuando acaba, lo que tenía prestado queda libre.
     fn release(&mut self, p: &Place) {
-        let (Root::Temp(l, _), Some(s)) = (&p.root, &mut self.state) else {
-            return;
-        };
-        spend(self.budget, s.loans.len());
+        let Root::Temp(l, _) = &p.root else { return };
+        self.scan();
+        let Some(s) = &mut self.state else { return };
         let held = |k: &LoanKey| k.holder == Holder::Var(*l);
         if s.loans.keys().any(held) {
             own(&mut s.loans, self.budget).retain(|k, _| !held(k));
@@ -467,8 +491,8 @@ impl<'a> Checker<'a> {
 
     /// Olvida las variables y los préstamos temporales posteriores a esas marcas.
     fn end_since(&mut self, live: usize, temps: u32) {
+        self.scan();
         let Some(s) = &mut self.state else { return };
-        spend(self.budget, s.moved.len() + s.loans.len());
         let born = &self.born;
         let ended = |k: &LoanKey| {
             born[k.owner] >= live
@@ -487,6 +511,7 @@ impl<'a> Checker<'a> {
 
     /// Saca un valor al ámbito `depth`: comprueba que sus dueños llegan vivos y olvida a los demás.
     fn leave(&mut self, prov: Prov, depth: u32) -> Prov {
+        spend(self.budget, prov.len());
         for o in &prov {
             self.check_lifetime(o, depth);
         }
@@ -564,8 +589,8 @@ impl<'a> Checker<'a> {
 
     fn access(&mut self, local: LocalId, path: &Path, p: &Place, how: Access) {
         self.checks = self.checks.saturating_add(1);
+        self.scan();
         let Some(state) = &self.state else { return };
-        spend(self.budget, state.moved.len() + state.loans.len());
         let f = self.f;
 
         // 1. ¿Sigue teniendo valor?
@@ -581,6 +606,9 @@ impl<'a> Checker<'a> {
         if let Some(((_, m), moved)) = hit {
             let d = self.use_after_move(local, path, p, how, m, *moved);
             self.diags.push(d);
+            return;
+        }
+        if how == Access::Reach {
             return;
         }
 
@@ -630,7 +658,7 @@ impl<'a> Checker<'a> {
             let owner = self.show(local, &k.path);
             let in_guard = matches!(k.holder, Holder::Guard(_));
             let (code, msg, label) = match how {
-                Access::Read => (
+                Access::Read | Access::Reach => (
                     "E0503",
                     format!("no se puede usar `{what}`: está prestado como `&mut`"),
                     "se usa mientras está prestado",
@@ -889,6 +917,7 @@ impl<'a> Checker<'a> {
     }
 
     fn lend(&mut self, holder: Holder, o: Origin) {
+        spend(self.budget, ENTRY_COST);
         if let Some(s) = &mut self.state {
             let key = LoanKey {
                 holder,
@@ -901,10 +930,10 @@ impl<'a> Checker<'a> {
     }
 
     fn held_by(&mut self, l: LocalId) -> Prov {
+        self.scan();
         let Some(s) = &self.state else {
             return Vec::new();
         };
-        spend(self.budget, s.loans.len());
         s.loans
             .iter()
             .filter(|(k, _)| k.holder == Holder::Var(l))
@@ -1035,6 +1064,19 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// Añade a `into` los préstamos de otro camino que aún no tiene: en un `match` con muchos
+    /// brazos casi todos se repiten.
+    fn gather(&mut self, into: &mut Prov, more: Prov) {
+        if into.is_empty() || more.is_empty() {
+            into.extend(more);
+            return;
+        }
+        spend(self.budget, (into.len() + more.len()) * ENTRY_COST);
+        let key = |o: &Origin| (o.owner, o.path.clone(), o.mutable);
+        let known: BTreeSet<_> = into.iter().map(key).collect();
+        into.extend(more.into_iter().filter(|o| !known.contains(&key(o))));
+    }
+
     /// Ejecuta `f` desde el estado actual y devuelve el estado en el que acaba.
     fn branch(
         &mut self,
@@ -1048,6 +1090,9 @@ impl<'a> Checker<'a> {
 
     /// Une dos caminos que llegan al mismo punto. Devuelve si `other` aportaba algo.
     fn merge(&mut self, into: &mut Option<State>, other: Option<State>) -> bool {
+        if *self.budget == 0 {
+            return false;
+        }
         match (into.as_mut(), other) {
             (_, None) => false,
             (None, other) => {
@@ -1110,7 +1155,7 @@ impl<'a> Checker<'a> {
         self.end_since(l.live, l.temps);
         let state = self.state.take();
         if is_break {
-            l.prov.extend(prov);
+            self.gather(&mut l.prov, prov);
             self.merge(&mut l.breaks, state);
         } else {
             self.merge(&mut l.continues, state);
@@ -1141,6 +1186,16 @@ impl<'a> Checker<'a> {
         match &e.kind {
             TExprKind::Int(_) | TExprKind::Str(_) | TExprKind::Unit => {}
             TExprKind::Read(p) => return self.read(p),
+            TExprKind::Discard(p) => {
+                if let Some(l) = self.walk_place(p, false) {
+                    // Solo importa que exista el array que se indexa.
+                    let path = self.steps(p);
+                    if let Some(i) = path.iter().rposition(|s| *s == Step::Index) {
+                        self.access(l, &path[..i].into(), p, Access::Reach);
+                    }
+                }
+                self.release(p);
+            }
             TExprKind::Len(p, _) => {
                 if let Some(l) = self.walk_place(p, false) {
                     let path = self.steps(p);
@@ -1194,7 +1249,7 @@ impl<'a> Checker<'a> {
                 match f {
                     Some(f) => {
                         let (other, p) = self.branch(&start, |c| c.expr(f, false));
-                        prov.extend(p);
+                        self.gather(&mut prov, p);
                         self.merge(&mut out, other);
                     }
                     None => {
@@ -1306,7 +1361,7 @@ impl<'a> Checker<'a> {
                     c.expr(&a.body, false)
                 })
             });
-            prov.extend(p);
+            self.gather(&mut prov, p);
             self.merge(&mut out, end);
         }
         self.state = out;

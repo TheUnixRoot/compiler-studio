@@ -82,7 +82,7 @@ fn expresiones_y_precedencia() {
         i32::MIN
     );
     assert_eq!(ret("if 1 < 2 && 3 >= 3 || false { 10 } else { 20 }"), 10);
-    assert_eq!(ret("-1 as u32 as i32"), -1);
+    assert_eq!(ret("-1i32 as u32 as i32"), -1);
     assert_eq!(ret("(4294967295 as u32 > 1) as i32"), 1);
     assert_eq!(ret("true as i32 + ('A' as u32) as i32"), 66);
 }

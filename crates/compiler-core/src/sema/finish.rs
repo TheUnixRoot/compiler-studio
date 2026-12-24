@@ -56,14 +56,26 @@ impl FnCx<'_, '_> {
         *t = self.settled(t);
     }
 
+    /// Cierra algo que solo se ejecuta si `runs`.
+    fn guarded<T>(&mut self, runs: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.quiet;
+        self.quiet |= !runs;
+        let r = f(self);
+        self.quiet = before;
+        r
+    }
+
     fn block_types(&mut self, b: &mut TBlock) {
+        let before = self.quiet;
         for s in &mut b.stmts {
             let (TStmt::Let(_, e) | TStmt::Expr(e)) = s;
             self.expr_types(e);
+            self.quiet |= e.ty == Ty::Never;
         }
         if let Some(e) = &mut b.tail {
             self.expr_types(e);
         }
+        self.quiet = before;
         self.settle(&mut b.ty);
     }
 
@@ -77,7 +89,7 @@ impl FnCx<'_, '_> {
                 continue;
             };
             if let Some(v) = self.expr_types(i) {
-                if v >= *len {
+                if v >= *len && !self.quiet {
                     let shown = if i.ty == Ty::I32 {
                         (v as i32).to_string()
                     } else {
@@ -127,6 +139,10 @@ impl FnCx<'_, '_> {
                 Some(*v)
             }
             TExprKind::Str(_) | TExprKind::Unit | TExprKind::Continue => None,
+            TExprKind::Discard(p) => {
+                self.place_types(p);
+                None
+            }
             TExprKind::Read(p) => {
                 self.place_types(p);
                 match p.root {
@@ -152,6 +168,12 @@ impl FnCx<'_, '_> {
                 }
                 let v = self.expr_types(a);
                 if *op == TUnOp::Neg && a.ty == Ty::U32 {
+                    let hint = match a.kind {
+                        TExprKind::Int(v) if v <= 1 << 31 => {
+                            format!("si quieres los bits de un `i32`: `-{v}i32 as u32`")
+                        }
+                        _ => "usa `i32`, o `0 - x` si quieres aritmética módulo 2^32".to_owned(),
+                    };
                     self.s.diags.push(
                         Diagnostic::error(
                             "E0600",
@@ -159,7 +181,7 @@ impl FnCx<'_, '_> {
                             "no se puede cambiar el signo de un `u32`",
                         )
                         .label("`u32` no tiene negativos")
-                        .hint("usa `i32`, o `0 - x` si quieres aritmética módulo 2^32"),
+                        .hint(hint),
                     );
                     return None;
                 }
@@ -173,11 +195,8 @@ impl FnCx<'_, '_> {
                 let signed = a.ty != Ty::U32;
                 self.check_constant_op(*op, signed, x, y, span)
             }
-            TExprKind::And(a, b) | TExprKind::Or(a, b) => {
-                self.expr_types(a);
-                self.expr_types(b);
-                None
-            }
+            TExprKind::And(a, b) => self.logic_types(a, b, 0),
+            TExprKind::Or(a, b) => self.logic_types(a, b, 1),
             TExprKind::Cast(a) => {
                 let v = self.expr_types(a);
                 if let Ty::Enum(_) = a.ty {
@@ -223,16 +242,16 @@ impl FnCx<'_, '_> {
                 None
             }
             TExprKind::If(c, t, f) => {
-                self.expr_types(c);
-                self.block_types(t);
+                let c = self.expr_types(c);
+                self.guarded(c != Some(0), |cx| cx.block_types(t));
                 if let Some(f) = f {
-                    self.expr_types(f);
+                    self.guarded(c != Some(1), |cx| cx.expr_types(f));
                 }
                 None
             }
             TExprKind::While(c, b) => {
-                self.expr_types(c);
-                self.block_types(b);
+                let c = self.expr_types(c);
+                self.guarded(c != Some(0), |cx| cx.block_types(b));
                 None
             }
             TExprKind::Loop(b) | TExprKind::Block(b) => {
@@ -263,6 +282,17 @@ impl FnCx<'_, '_> {
         }
     }
 
+    /// `a && b` o `a || b`; con `a` igual a `decides`, `b` no se evalúa.
+    fn logic_types(&mut self, a: &mut TExpr, b: &mut TExpr, decides: u32) -> Option<u32> {
+        let x = self.expr_types(a);
+        let y = self.guarded(x != Some(decides), |cx| cx.expr_types(b));
+        if x == Some(decides) || y == Some(decides) {
+            Some(decides)
+        } else {
+            x.and(y)
+        }
+    }
+
     /// Operaciones que fallarían siempre: `x / 0`, `x << 40`.
     fn check_constant_op(
         &mut self,
@@ -273,6 +303,9 @@ impl FnCx<'_, '_> {
         span: Span,
     ) -> Option<u32> {
         let y = y?;
+        if self.quiet {
+            return fold_binary(op, signed, x?, y);
+        }
         if matches!(op, BinOp::Div | BinOp::Rem) && y == 0 {
             self.s.diags.push(
                 Diagnostic::error("E0080", span, "división por cero")
@@ -295,9 +328,8 @@ impl FnCx<'_, '_> {
         fold_binary(op, signed, x, y)
     }
 
-    /// En una constante desbordarse es un error, que se da al evaluarla.
     fn warn_overflow(&mut self, span: Span) {
-        if !self.in_const {
+        if !self.quiet {
             self.s.diags.push(
                 Diagnostic::warning("arithmetic_overflow", span, "la operación se desborda")
                     .label("el resultado se toma módulo 2^32"),

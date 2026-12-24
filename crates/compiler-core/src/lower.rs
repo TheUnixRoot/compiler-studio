@@ -741,6 +741,9 @@ impl<'a, 'p> FnCx<'a, 'p> {
         self.line = e.span.line;
         match &e.kind {
             TExprKind::Unit => {}
+            TExprKind::Discard(p) => {
+                self.place(p);
+            }
             TExprKind::Read(p) if !e.ty.is_scalar() => {
                 let loc = self.place(p);
                 if let (Loc::Mem(from), Dest::Mem(to)) = (loc, dest) {

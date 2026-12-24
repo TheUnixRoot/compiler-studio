@@ -406,3 +406,40 @@ fn el_trabajo_no_depende_del_tamano_del_estado() {
     let took = start.elapsed();
     assert!(took < Duration::from_secs(30), "{took:?}");
 }
+
+/// Mil referencias distintas en `r`, que se copian en otras `copies`; después, `rest`.
+fn many_loans(copies: usize, rest: &str) -> String {
+    let mut s = String::from("fn main() { let c = mmio_read(0xF0) == 0; let mut r = &c;\n");
+    for i in 0..1000 {
+        write!(s, "let x{i}=c;r=&x{i};").unwrap();
+    }
+    for i in 0..copies {
+        write!(s, "let _{i}=r;").unwrap();
+    }
+    s + rest + "}"
+}
+
+#[test]
+fn al_agotar_el_presupuesto_se_deja_de_trabajar() {
+    let start = Instant::now();
+    let c = check(&many_loans(550, &"let a=1;".repeat(3500)));
+    assert!(c.diagnostics.iter().any(|d| d.code == "S0008"));
+    // Es inmediato; el margen es para máquinas cargadas.
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn las_copias_del_estado_tienen_limite() {
+    let nested = format!("{}{}", "if c{let z=&c;".repeat(80), "}".repeat(80));
+    let deep = check(&many_loans(200, &nested));
+    assert!(deep.diagnostics.iter().any(|d| d.code == "S0008"));
+    // Los brazos repiten los mismos préstamos: se guardan una sola vez.
+    let arms = format!("let _q=match 1{{{}_=>r}};", "1=>r,".repeat(2000));
+    assert!(check(&many_loans(5, &arms)).program.is_some());
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+    let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(kib < 300 * 1024, "{kib} KiB");
+}

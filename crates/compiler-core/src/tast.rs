@@ -42,6 +42,10 @@ impl Ty {
     pub fn is_int(&self) -> bool {
         matches!(self, Ty::I32 | Ty::U32 | Ty::IntVar(_))
     }
+    /// Entero o `bool`: admite operadores.
+    pub fn is_number(&self) -> bool {
+        self.is_int() || *self == Ty::Bool
+    }
     /// Cabe en un registro.
     pub fn is_scalar(&self) -> bool {
         matches!(
@@ -294,6 +298,8 @@ pub enum TExprKind {
     Unit,
     /// Leer un lugar: copia o, si el tipo no es `Copy`, movimiento.
     Read(Place),
+    /// `let _ = a[f()];`: evalúa el lugar sin leerlo ni moverlo.
+    Discard(Place),
     Unary(TUnOp, Box<TExpr>),
     /// Operandos del mismo tipo, salvo en los desplazamientos.
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
@@ -473,7 +479,10 @@ impl TExpr {
         f(self);
         match &self.kind {
             TExprKind::Int(_) | TExprKind::Str(_) | TExprKind::Unit | TExprKind::Continue => {}
-            TExprKind::Read(p) | TExprKind::Len(p, _) | TExprKind::Ref(_, p) => p.visit(f),
+            TExprKind::Read(p)
+            | TExprKind::Discard(p)
+            | TExprKind::Len(p, _)
+            | TExprKind::Ref(_, p) => p.visit(f),
             TExprKind::Unary(_, a) | TExprKind::Cast(a) | TExprKind::Repeat(a, _) => a.visit(f),
             TExprKind::Binary(_, a, b) | TExprKind::And(a, b) | TExprKind::Or(a, b) => {
                 a.visit(f);

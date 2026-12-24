@@ -739,6 +739,17 @@ impl Parser<'_> {
             self.pos += 1;
             if let Infix::Cast = op {
                 let ty = self.ty()?;
+                // Rust lee aquí el principio de unos argumentos genéricos.
+                if self.is("<") || self.is("<<") {
+                    let d = Diagnostic::error(
+                        "P0004",
+                        self.span(),
+                        "un tipo tras `as` no puede ir seguido de `<`",
+                    )
+                    .label("parece el principio de unos argumentos genéricos")
+                    .hint("pon la conversión entre paréntesis: `(x as u32) < y`");
+                    return self.fail(d);
+                }
                 let span = lhs.span.to(ty.span);
                 lhs = self.mk(ExprKind::Cast(Box::new(lhs), ty), span)?;
                 continue;

@@ -232,6 +232,7 @@ impl View<'_> {
             TExprKind::Str(s) => ("literal", format!("{s:?}")),
             TExprKind::Unit => ("literal", "()".to_owned()),
             TExprKind::Read(p) => ("leer", self.place(p)),
+            TExprKind::Discard(p) => ("descartar", self.place(p)),
             TExprKind::Unary(op, _) => {
                 let s = if *op == TUnOp::Neg { "-" } else { "!" };
                 ("unario", s.to_owned())
@@ -283,7 +284,10 @@ impl View<'_> {
 
     fn children(&mut self, e: &TExpr) {
         match &e.kind {
-            TExprKind::Read(p) | TExprKind::Len(p, _) | TExprKind::Ref(_, p) => self.place_parts(p),
+            TExprKind::Read(p)
+            | TExprKind::Discard(p)
+            | TExprKind::Len(p, _)
+            | TExprKind::Ref(_, p) => self.place_parts(p),
             TExprKind::Assign(p, v) | TExprKind::AssignOp(_, p, v) => {
                 self.place_parts(p);
                 self.expr(v);

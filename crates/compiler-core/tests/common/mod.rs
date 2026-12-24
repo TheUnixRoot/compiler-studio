@@ -370,7 +370,8 @@ impl Gen {
                 3 if t == T::I => format!("(-{})", self.expr(t, d)),
                 3 | 4 => {
                     let u = if t == T::I { T::U } else { T::I };
-                    format!("({} as {})", self.expr(u, d), show(t))
+                    // En `-5 as u32` el literal sería `u32` y no tendría signo.
+                    format!("({} as {} as {})", self.expr(u, d), show(u), show(t))
                 }
                 5 if t == T::I => format!("({} as i32)", self.expr(T::B, d)),
                 6 if self.heavy => {

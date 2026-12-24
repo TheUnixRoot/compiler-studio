@@ -54,6 +54,8 @@ pub(super) fn overflows(op: BinOp, signed: bool, a: u32, b: u32) -> bool {
             None => return true,
         },
         BinOp::Div if y != 0 => x / y,
+        // El resto exacto es 0, pero Rust lo da por desbordado, igual que la división.
+        BinOp::Rem => return signed && a == i32::MIN as u32 && y == -1,
         BinOp::Shl | BinOp::Shr => return b >= 32,
         _ => return false,
     };
@@ -88,10 +90,12 @@ impl Sema<'_> {
                 let (x, y) = (self.const_int(a)?, self.const_int(b)?);
                 let r = fold_binary(*op, signed, x, y);
                 if r.is_none() || overflows(*op, signed, x, y) {
-                    let what = if r.is_none() {
-                        "división por cero"
-                    } else {
-                        "la operación se desborda"
+                    let what = match op {
+                        _ if r.is_none() => "división por cero",
+                        BinOp::Shl | BinOp::Shr => {
+                            "un entero de 32 bits se desplaza de 0 a 31 posiciones"
+                        }
+                        _ => "la operación se desborda",
                     };
                     return self.not_computable(e, what);
                 }

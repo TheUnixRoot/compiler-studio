@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use compiler_core::backend::TargetArch;
-use compiler_core::devices::{Platform, Verdict};
+use compiler_core::devices::{Platform, TrapKind, Verdict};
 use compiler_core::diag::render;
 use compiler_core::tast::Ty;
 use compiler_core::{check, compile, eval, vm};
@@ -442,4 +442,197 @@ fn los_mensajes_sugieren_codigo_que_existe() {
     assert!(!shown.contains("solo existe en arrays"), "{shown}");
     rejects("fn main() -> i32 { let v = 3; v.len() }", &["E0599"]);
     rejects("const A: i32 = return 3; fn main() { }", &["E0572"]);
+}
+
+// --- `break` dentro del valor de otro `break` ---------------------------------
+
+#[test]
+fn un_break_dentro_del_valor_de_otro_decide_el_tipo_del_bucle() {
+    let p = "struct P { x: i32 } fn eat(p: P) -> i32 { p.x }";
+    let once = "let p = loop { break { break P { x: 4 }; }; };";
+    assert_eq!(
+        ret(&format!("{p} fn main() -> i32 {{ {once} eat(p) + 1 }}")),
+        5
+    );
+    rejects(
+        &format!("{p} fn main() -> i32 {{ {once} eat(p) + eat(p) }}"),
+        &["E0382"],
+    );
+    assert_eq!(
+        main_ret("let x: u32 = loop { break { break 7; }; }; x as i32"),
+        7
+    );
+    let f = "fn f(c: bool) -> i32 { loop { break { if c { break 1; } 2 }; } }";
+    assert_eq!(
+        ret(&format!(
+            "{f} fn main() -> i32 {{ f(true) + f(false) * 10 }}"
+        )),
+        21
+    );
+    for body in [
+        "loop { break { if c { break 1; } true }; };",
+        "loop { break { if c { break; } 5 }; }",
+    ] {
+        rejects(
+            &format!("fn main() {{ let c = 1 < 2; {body} }}"),
+            &["E0308"],
+        );
+    }
+}
+
+// --- `let _ = lugar;` ---------------------------------------------------------
+
+#[test]
+fn descartar_un_lugar_lo_evalua() {
+    let items = "struct P { x: i32 }
+        fn f(n: &mut i32) -> i32 { *n += 1; *n }
+        fn mk(n: &mut i32) -> P { *n += 5; P { x: 1 } }";
+    for (body, want) in [
+        ("let a = [1, 2]; let _ = a[f(&mut n)];", 1),
+        ("let a = [1, 2]; let _: i32 = a[f(&mut n)];", 1),
+        ("let _ = mk(&mut n).x;", 5),
+        // Ni lo mueve ni lo lee.
+        (
+            "let a = [P { x: 3 }, P { x: 9 }]; let _ = a[f(&mut n)]; n += a[1].x;",
+            10,
+        ),
+        (
+            "let p = P { x: 3 }; let _ = p; n += p.x; let q = p; let _ = p.x; n += q.x;",
+            6,
+        ),
+        (
+            "let mut a = [1, 2]; let r = &mut a; let _ = a[f(&mut n)]; n += r[1];",
+            3,
+        ),
+        ("let x = return 8; let _ = x;", 8),
+    ] {
+        let src = format!("{items} fn main() -> i32 {{ let mut n = 0; {body} n }}");
+        assert_eq!(ret(&src), want, "{body}");
+    }
+    let src =
+        format!("{items} fn main() {{ let mut n = 1; let a = [1, 2]; let _ = a[f(&mut n)]; }}");
+    for t in TargetArch::ALL {
+        let c = compile(&src, t, 2);
+        let run = vm::run(&c.output.unwrap(), 10_000).outcome;
+        assert_eq!(run.trap.unwrap().kind, TrapKind::IndexOutOfBounds);
+        let oracle = eval::run(&c.program.unwrap(), t.platform(), 10_000);
+        assert_eq!(oracle.trap.unwrap().kind, TrapKind::IndexOutOfBounds);
+    }
+    rejects("fn main() { let a = [1, 2]; let _ = a[2]; }", &["E0080"]);
+    // Indexar sí exige que el array exista.
+    let moved = "let a = [P { x: 3 }]; let b = a; let _ = a[0]; b[0].x";
+    rejects(
+        &format!("struct P {{ x: i32 }} fn main() -> i32 {{ {moved} }}"),
+        &["E0382"],
+    );
+}
+
+// --- Referencias en operaciones -----------------------------------------------
+
+#[test]
+fn una_referencia_compartida_sirve_de_operando() {
+    let vars = "let v = 5; let r = &v; let q = &3;";
+    for (e, want) in [
+        ("-r + r * q + (r << 1) + (1 << q) + !q + 7 / r - r % q", 23),
+        ("(r < q) as i32 + (r == r) as i32", 1),
+        ("{ let mut x = 1; x += r; x <<= q; x }", 48),
+        ("{ let b = &true; (!b | (b ^ false)) as i32 }", 1),
+        ("{ let mut m = 5; let s = &mut m; (s == r) as i32 }", 1),
+    ] {
+        assert_eq!(main_ret(&format!("{vars} {e}")), want, "{e}");
+    }
+}
+
+#[test]
+fn donde_hace_falta_el_valor_se_pide_seguir_la_referencia() {
+    let vars = "let mut v = 5; let mut w = 1;";
+    for (code, body) in [
+        ("E0369", "let r = &v; r < 6;"),
+        ("E0369", "let r = &v; 6 == r;"),
+        ("E0369", "let r = &mut v; r + 1;"),
+        ("E0369", "let r = &mut v; 1 + r;"),
+        ("E0369", "let r = &mut v; w += r;"),
+        ("E0369", "let r = &mut v; let s = &w; r < s;"),
+        ("E0600", "let r = &mut v; -r;"),
+        ("E0605", "let r = &v; r as u32;"),
+        ("E0277", "let r = &v; for i in 0..r { print_i32(i); }"),
+        ("E0277", "let r = &v; for i in r..9 { print_i32(i); }"),
+        ("E0277", "let r = &v; let a = [1, 2]; w = a[r];"),
+    ] {
+        let shown = rejects(&format!("fn main() {{ {vars} {body} }}"), &[code]);
+        assert!(shown.contains("escribe `*r`"), "{body}:\n{shown}");
+    }
+    let shown = rejects("fn main() { let v = 1; let _x = &v + 1; }", &["E0369"]);
+    assert!(shown.contains("quita el `&`"), "{shown}");
+}
+
+// --- Constantes: nombres y evaluación -----------------------------------------
+
+#[test]
+fn el_nombre_de_una_constante_no_sirve_para_una_variable() {
+    for main in [
+        "fn main() -> i32 { let X = 5; X }",
+        "fn main() -> i32 { let mut s = 0; for X in 0..5 { s += X; } s }",
+        "fn f(X: i32) -> i32 { X } fn main() -> i32 { f(3) }",
+    ] {
+        let src = format!("const X: i32 = 3; {main}");
+        let shown = rejects(&src, &["E0005"]);
+        assert!(shown.contains("la constante se declara aquí"), "{shown}");
+    }
+    assert_eq!(
+        ret("const X: i32 = 3; fn main() -> i32 { let _ = X; match 3 { X => 1, _ => 2 } }"),
+        1
+    );
+}
+
+#[test]
+fn el_resto_tambien_se_desborda() {
+    let min = "(-2147483647 - 1) % -1";
+    rejects(
+        &format!("const M: i32 = {min}; fn main() -> i32 {{ M }}"),
+        &["E0080"],
+    );
+    let src = format!("fn main() -> i32 {{ {min} }}");
+    assert_eq!(warnings(&src), ["arithmetic_overflow"]);
+    assert_eq!(ret(&src), 0);
+}
+
+#[test]
+fn lo_que_no_se_evalua_no_falla() {
+    for e in [
+        "false && 1 / 0 == 0",
+        "false && 1 << 40 == 0",
+        "false && A[5] == 0",
+    ] {
+        let src = format!(
+            "const A: [i32; 2] = [1, 2]; const B: bool = {e};
+             fn main() -> i32 {{ let b = {e}; (B || b) as i32 }}"
+        );
+        assert_eq!(ret(&src), 0, "{e}");
+    }
+    for body in [
+        "(true || 1 / 0 == 0) as i32",
+        "if false { 1 / 0 } else { 1 }",
+        "if true { 1 } else { 1 / 0 }",
+        "while false && true { print_i32(1 / 0); } 1",
+        "if true { return 1; print_i32(1 / 0); } 2",
+    ] {
+        assert_eq!(main_ret(body), 1, "{body}");
+    }
+    for e in ["true && 1 / 0 == 0", "false || 1 % 0 == 0", "1 << 32 == 0"] {
+        rejects(
+            &format!("const B: bool = {e}; fn main() {{ let _ = B; }}"),
+            &["E0080"],
+        );
+        rejects(&format!("fn main() {{ let _b = {e}; }}"), &["E0080"]);
+    }
+}
+
+#[test]
+fn un_literal_con_signo_o_negado_toma_el_tipo_de_la_conversion() {
+    assert_eq!(main_ret("let x = !4294967295 as u32; x as i32"), 0);
+    assert_eq!(main_ret("let x = !-1 as i32; x"), 0);
+    assert_eq!(main_ret("let x = -1i32 as u32; x as i32"), -1);
+    let shown = rejects("fn main() { let _x = -1 as u32; }", &["E0600"]);
+    assert!(shown.contains("`-1i32 as u32`"), "{shown}");
 }

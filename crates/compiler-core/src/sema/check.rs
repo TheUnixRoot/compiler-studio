@@ -41,6 +41,9 @@ pub(super) struct FnCx<'s, 'a> {
     pub ints: Vec<Option<Ty>>,
     /// Dentro de una `const`: no hay variables ni función.
     pub in_const: bool,
+    /// Lo que se está cerrando no llega a ejecutarse, o es una constante y falla al evaluarla:
+    /// una división por cero no es un error.
+    pub quiet: bool,
     /// Lo último comprobado no termina nunca: lo que siga es inalcanzable.
     diverges: bool,
     matches: Vec<MatchCheck>,
@@ -135,6 +138,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
             loops: Vec::new(),
             ints: Vec::new(),
             in_const,
+            quiet: in_const,
             diverges: false,
             matches: Vec::new(),
             errors,
@@ -162,6 +166,20 @@ impl<'s, 'a> FnCx<'s, 'a> {
         // `_` descarta el valor: no se puede leer después.
         if &*name.name == "_" {
             return id;
+        }
+        // Los patrones de `match` no llegan aquí: en ellos el nombre es la constante.
+        if let Some(&c) = self.s.const_names.get(&name.name) {
+            let first = self.s.const_decls[c].name.span;
+            self.s.diags.push(
+                Diagnostic::error(
+                    "E0005",
+                    name.span,
+                    format!("`{}` ya es el nombre de una constante", name.name),
+                )
+                .label("aquí sería el valor de la constante, no una variable nueva")
+                .also(first, "la constante se declara aquí")
+                .hint("usa otro nombre; los de las variables van en minúsculas"),
+            );
         }
         self.names.entry(name.name.clone()).or_default().push(id);
         if let Some(scope) = self.scopes.last_mut() {
@@ -261,7 +279,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 "pasa una referencia: `&{}…`",
                 if *m { "mut " } else { "" }
             )),
-            (a, Ty::Ref(_, inner)) if *a == **inner => d.hint("sigue la referencia con `*`"),
+            (a, Ty::Ref(_, inner)) if *a == **inner || a.is_int() && inner.is_int() => {
+                d.hint("sigue la referencia con `*`")
+            }
             (Ty::Ref(true, _), Ty::Ref(false, _)) => {
                 d.hint("hace falta un préstamo mutable: `&mut …`")
             }
@@ -371,7 +391,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
     fn block(&mut self, b: &ast::Block, expected: Option<&Ty>) -> TBlock {
         self.scoped(|cx| {
             let before = std::mem::replace(&mut cx.diverges, false);
-            let stmts = b.stmts.iter().filter_map(|s| cx.stmt(s)).collect();
+            let stmts = b.stmts.iter().map(|s| cx.stmt(s)).collect();
             let tail = b.tail.as_ref().map(|e| Box::new(cx.expr(e, expected)));
             let ty = match &tail {
                 _ if cx.diverges => Ty::Never,
@@ -388,7 +408,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
         })
     }
 
-    fn stmt(&mut self, s: &Stmt) -> Option<TStmt> {
+    fn stmt(&mut self, s: &Stmt) -> TStmt {
         match s {
             Stmt::Let {
                 mutable,
@@ -402,9 +422,15 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     e = self.coerce(e, w, &format!("`{}`", name.name));
                 }
                 if &*name.name == "_" {
-                    // `let _ = x` no mueve `x`.
-                    let place = matches!(e.kind, TExprKind::Read(_));
-                    return (!place).then_some(TStmt::Expr(e));
+                    // `let _ = x` no lee ni mueve `x`, pero `let _ = a[f()]` llama a `f`.
+                    if let TExprKind::Read(p) = e.kind {
+                        e = TExpr {
+                            kind: TExprKind::Discard(p),
+                            ty: Ty::Unit,
+                            span: e.span,
+                        };
+                    }
+                    return TStmt::Expr(e);
                 }
                 let t = want.unwrap_or_else(|| e.ty.clone());
                 let shown = self.shallow(&t);
@@ -420,7 +446,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     );
                 }
                 let id = self.declare(name, t, *mutable);
-                Some(TStmt::Let(id, e))
+                TStmt::Let(id, e)
             }
             Stmt::Expr(e, semi) => {
                 let want = if *semi { None } else { Some(&Ty::Unit) };
@@ -439,7 +465,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     self.coerce_dead(&mut t, &Ty::Unit, "esta sentencia");
                 }
                 // `x;` sobre un valor no `Copy` lo movería: se conserva tal cual.
-                Some(TStmt::Expr(t))
+                TStmt::Expr(t)
             }
         }
     }
@@ -578,8 +604,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 let ty = p.ty.clone();
                 let shift = matches!(op, BinOp::Shl | BinOp::Shr);
                 let v = self.expr(rhs, (!shift).then_some(&ty));
-                let v = self.scalar(v);
-                if !self.operands(span, *op, &ty, &v) {
+                let v = self.operand(v);
+                let deref = self.deref_hint(&v);
+                if !self.operands(span, *op, &ty, &v, deref) {
                     return error(span);
                 }
                 p.ty = ty;
@@ -743,12 +770,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
             span,
         };
         self.inside_loop(span, "break");
-        let Some(l) = self.loops.last_mut().filter(|l| !l.condition) else {
+        let Some(l) = self.loops.last().filter(|l| !l.condition) else {
             return mk(None);
         };
-        let first = !std::mem::replace(&mut l.has_break, true);
-        let declared = l.result.clone();
-        let Some(want) = declared else {
+        let Some(guess) = l.result.clone() else {
             if let Some(v) = v {
                 self.s.diags.push(
                     Diagnostic::error("E0571", v.span, "`break` con valor fuera de un `loop`")
@@ -758,23 +783,26 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
             return mk(None);
         };
-        let guess = (want != Ty::Never).then_some(want.clone());
         let found = match v {
-            Some(v) => self.expr(v, guess.as_ref()),
+            Some(v) => self.expr(v, Some(&guess).filter(|t| **t != Ty::Never)),
             None => unit(span),
         };
+        // El valor puede contener otro `break` de este bucle, que cuenta antes que este.
+        let Some(l) = self.loops.last_mut() else {
+            return mk(None);
+        };
+        let first = !std::mem::replace(&mut l.has_break, true);
+        let want = l.result.clone().unwrap_or(guess);
         // El primer `break` fija el tipo si el contexto no lo ha hecho.
         let free = want == Ty::Never;
         let want = if first && v.is_none() {
             Ty::Unit
-        } else if want == Ty::Never {
+        } else if free {
             found.ty.clone()
         } else {
             want
         };
-        if let Some(l) = self.loops.last_mut() {
-            l.result = Some(want.clone());
-        }
+        l.result = Some(want.clone());
         // Sin un tipo que lo exija, un `&mut T` se mueve en lugar de volver a prestarse.
         let found = if free {
             found
@@ -884,16 +912,17 @@ impl<'s, 'a> FnCx<'s, 'a> {
             ExprKind::Index(inner, idx) => {
                 let p = self.place(inner, false);
                 let i = self.expr(idx, None);
-                let i = self.scalar(i);
                 let mut p = p?;
                 self.auto_deref(&mut p);
                 let ity = self.shallow(&i.ty);
                 if !ity.is_int() && !matches!(ity, Ty::Error | Ty::Never) {
                     let shown = self.show(&ity);
-                    self.s.diags.push(
-                        Diagnostic::error("E0277", idx.span, "índice de tipo no válido")
-                            .label(format!("se esperaba `i32` o `u32` y se encontró `{shown}`")),
-                    );
+                    let mut d = Diagnostic::error("E0277", idx.span, "índice de tipo no válido")
+                        .label(format!("se esperaba `i32` o `u32` y se encontró `{shown}`"));
+                    if let Some(h) = self.deref_hint(&i) {
+                        d = d.hint(h);
+                    }
+                    self.s.diags.push(d);
                     return Err(Box::new(error(e.span)));
                 }
                 match self.shallow(&p.ty) {
@@ -1015,34 +1044,58 @@ impl<'s, 'a> FnCx<'s, 'a> {
         Err(Box::new(error(e.span)))
     }
 
-    /// Lee a través de una referencia a escalar: `r + 1` con `r: &i32`.
-    fn scalar(&mut self, e: TExpr) -> TExpr {
+    /// Valor de un operando aritmético: Rust admite `r + 1` y `-r` con `r: &i32`, pero no con
+    /// `r: &mut i32`.
+    fn operand(&mut self, e: TExpr) -> TExpr {
+        match self.shallow(&e.ty) {
+            Ty::Ref(false, _) => self.deref_number(e),
+            _ => e,
+        }
+    }
+
+    /// Cómo leer el escalar al que apunta `e`, para los sitios donde hay que escribir el `*`.
+    fn deref_hint(&self, e: &TExpr) -> Option<String> {
+        let Ty::Ref(_, t) = self.shallow(&e.ty) else {
+            return None;
+        };
+        if !t.is_number() {
+            return None;
+        }
+        Some(match &e.kind {
+            TExprKind::Read(Place {
+                root: Root::Local(l),
+                proj,
+                ..
+            }) if proj.is_empty() => {
+                format!("es una referencia: escribe `*{}`", self.locals[*l].name)
+            }
+            TExprKind::Ref(..) => "quita el `&`: aquí hace falta el valor".to_owned(),
+            _ => "es una referencia: escribe `*` delante para leer su valor".to_owned(),
+        })
+    }
+
+    /// Lee el número al que apunta una referencia.
+    fn deref_number(&mut self, e: TExpr) -> TExpr {
         let Ty::Ref(m, t) = self.shallow(&e.ty) else {
             return e;
         };
-        let span = e.span;
-        if !t.is_int() {
+        if !t.is_number() {
             return e;
         }
-        let ty = (*t).clone();
-        match e.kind {
-            TExprKind::Read(mut p) => {
-                p.proj.push(Proj {
-                    kind: ProjKind::Deref(m),
-                    ty: ty.clone(),
-                });
-                p.ty = ty.clone();
-                TExpr {
-                    kind: TExprKind::Read(p),
-                    ty,
-                    span,
-                }
-            }
-            kind => TExpr {
-                kind,
-                ty: e.ty,
-                span,
-            },
+        let (ty, span) = ((*t).clone(), e.span);
+        // El préstamo de `&x + f()` duraría hasta sumar: en ese caso se pide el valor.
+        let TExprKind::Read(mut p) = e.kind else {
+            return e;
+        };
+        p.proj.push(Proj {
+            kind: ProjKind::Deref(m),
+            ty: ty.clone(),
+        });
+        p.ty = ty.clone();
+        TExpr {
+            kind: TExprKind::Read(p),
+            ty,
+            span,
         }
     }
 
@@ -1050,7 +1103,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
 
     fn unary(&mut self, span: Span, op: UnOp, a: &Expr, expected: Option<&Ty>) -> TExpr {
         let v = self.expr(a, expected);
-        let v = self.scalar(v);
+        let v = self.operand(v);
         let ty = self.shallow(&v.ty);
         let kind = match (op, &ty) {
             (_, Ty::Error | Ty::Never) => return v,
@@ -1061,14 +1114,16 @@ impl<'s, 'a> FnCx<'s, 'a> {
             _ => {
                 let shown = self.show(&ty);
                 let sym = if op == UnOp::Neg { "-" } else { "!" };
-                self.s.diags.push(
-                    Diagnostic::error(
-                        "E0600",
-                        span,
-                        format!("no se puede aplicar `{sym}` a un valor `{shown}`"),
-                    )
-                    .label("operador no válido para este tipo"),
-                );
+                let mut d = Diagnostic::error(
+                    "E0600",
+                    span,
+                    format!("no se puede aplicar `{sym}` a un valor `{shown}`"),
+                )
+                .label("operador no válido para este tipo");
+                if let Some(h) = self.deref_hint(&v) {
+                    d = d.hint(h);
+                }
+                self.s.diags.push(d);
                 return error(span);
             }
         };
@@ -1079,20 +1134,26 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
     }
 
-    /// Comprueba que `a op b` tiene sentido, unificando los tipos.
-    fn operands(&mut self, span: Span, op: BinOp, a: &Ty, b: &TExpr) -> bool {
+    /// Comprueba que `a op b` tiene sentido, unificando los tipos. `deref` es la pista si alguno
+    /// es una referencia.
+    fn operands(
+        &mut self,
+        span: Span,
+        op: BinOp,
+        a: &Ty,
+        b: &TExpr,
+        deref: Option<String>,
+    ) -> bool {
         let (x, y) = (self.shallow(a), self.shallow(&b.ty));
         if matches!(x, Ty::Error | Ty::Never) || matches!(y, Ty::Error | Ty::Never) {
             return x != Ty::Error && y != Ty::Error;
         }
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let ok_type = |t: &Ty| match op {
-            BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Eq | BinOp::Ne => {
-                t.is_int() || *t == Ty::Bool
-            }
+            BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Eq | BinOp::Ne => t.is_number(),
             _ => t.is_int(),
         };
-        if !ok_type(&x) || (shift && !y.is_int()) {
+        if !ok_type(&x) || (shift && !y.is_int()) || deref.is_some() {
             let (sx, sy) = (self.show(&x), self.show(&y));
             let mut d = Diagnostic::error(
                 "E0369",
@@ -1100,7 +1161,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 format!("no se puede aplicar `{}` a `{sx}` y `{sy}`", op.symbol()),
             )
             .label("operación no definida para estos tipos");
-            if let Ty::Enum(_) = x {
+            if let Some(h) = deref {
+                d = d.hint(h);
+            } else if let Ty::Enum(_) = x {
                 d = d.hint("los enums se comparan con `match`");
             } else if let Ty::Ref(..) = x {
                 d = d.hint("sigue la referencia con `*`");
@@ -1128,12 +1191,19 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let cmp = op.is_comparison();
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let hint = if cmp { None } else { expected };
-        let x = self.expr(a, hint);
-        let x = self.scalar(x);
+        let mut x = self.expr(a, hint);
+        if !cmp {
+            x = self.operand(x);
+        }
+        let mut y = self.expr(b, (!shift).then_some(&x.ty));
+        if !cmp {
+            y = self.operand(y);
+        } else if self.comparable(op, &x.ty, &y.ty) {
+            (x, y) = (self.deref_number(x), self.deref_number(y));
+        }
         let xt = x.ty.clone();
-        let y = self.expr(b, (!shift).then_some(&xt));
-        let y = self.scalar(y);
-        if !self.operands(span, op, &xt, &y) {
+        let deref = self.deref_hint(&x).or_else(|| self.deref_hint(&y));
+        if !self.operands(span, op, &xt, &y, deref) {
             return error(span);
         }
         let ty = if cmp { Ty::Bool } else { xt };
@@ -1141,6 +1211,14 @@ impl<'s, 'a> FnCx<'s, 'a> {
             kind: TExprKind::Binary(op, Box::new(x), Box::new(y)),
             ty,
             span,
+        }
+    }
+
+    /// Dos referencias se comparan por el valor apuntado; una referencia y un entero, no.
+    fn comparable(&self, op: BinOp, a: &Ty, b: &Ty) -> bool {
+        match (self.shallow(a), self.shallow(b)) {
+            (Ty::Ref(m, _), Ty::Ref(n, _)) => m == n || matches!(op, BinOp::Eq | BinOp::Ne),
+            _ => false,
         }
     }
 
@@ -1155,10 +1233,8 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 };
             }
         }
-        // `3000000000 as u32`: el literal toma el tipo de destino.
-        let literal = matches!(a.kind, ExprKind::Int(_, None));
-        let v = self.expr(a, literal.then_some(&to));
-        let v = self.scalar(v);
+        // `3000000000 as u32` y `!0 as u32`: el literal toma el tipo de destino.
+        let v = self.expr(a, is_int_literal(a).then_some(&to));
         let from = self.shallow(&v.ty);
         if to == Ty::Error {
             return error(span);
@@ -1184,6 +1260,8 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 d = d.hint("compara con cero: `… != 0`");
             } else if let Ty::Enum(_) = from {
                 d = d.hint("tiene variantes con datos: usa `match`");
+            } else if let Some(h) = self.deref_hint(&v) {
+                d = d.hint(h);
             }
             self.s.diags.push(d);
             return error(span);
@@ -1706,18 +1784,19 @@ impl<'s, 'a> FnCx<'s, 'a> {
         body: &ast::Block,
     ) -> TExpr {
         let a = self.expr(lo, None);
-        let a = self.scalar(a);
-        let b = self.expr(hi, Some(&a.ty.clone()));
-        let b = self.scalar(b);
+        let b = self.expr(hi, Some(&a.ty));
         let (x, y) = (self.shallow(&a.ty), self.shallow(&b.ty));
         let mut ty = x.clone();
-        for (t, e) in [(&x, lo), (&y, hi)] {
+        for (t, e) in [(&x, &a), (&y, &b)] {
             if !t.is_int() && !matches!(t, Ty::Error | Ty::Never) {
                 let shown = self.show(t);
-                self.s.diags.push(
+                let mut d =
                     Diagnostic::error("E0277", e.span, "el rango de un `for` debe ser de enteros")
-                        .label(format!("se encontró `{shown}`")),
-                );
+                        .label(format!("se encontró `{shown}`"));
+                if let Some(h) = self.deref_hint(e) {
+                    d = d.hint(h);
+                }
+                self.s.diags.push(d);
                 ty = Ty::Error;
             }
         }
@@ -2135,6 +2214,15 @@ impl<'s, 'a> FnCx<'s, 'a> {
             );
         }
         fits
+    }
+}
+
+/// Literal sin sufijo, quizá con `-` o `!` delante.
+fn is_int_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_, None) => true,
+        ExprKind::Unary(_, a) => is_int_literal(a),
+        _ => false,
     }
 }
 
