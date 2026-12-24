@@ -293,11 +293,13 @@ fn direct(steps: &[Step]) -> bool {
 
 impl<'a> Checker<'a> {
     fn function(&mut self) {
-        self.depth = 1;
-        for &p in &self.f.params {
+        let f = self.f;
+        for &p in &f.params {
+            // Lo que guarda un parámetro `&T` viene de quien llama: vive más que los demás.
+            self.depth = !matches!(f.locals[p].ty, Ty::Ref(..)) as u32;
             self.declare(p);
         }
-        let f = self.f;
+        self.depth = 1;
         self.block(&f.body);
         if *self.budget == 0 {
             self.diags.push(
@@ -437,10 +439,15 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// El temporal de un lugar tiene un solo uso: cuando acaba, sus préstamos también.
+    /// El temporal de un lugar tiene un solo uso: cuando acaba, lo que tenía prestado queda libre.
     fn release(&mut self, p: &Place) {
-        if let Root::Temp(l, _) = p.root {
-            self.forget(l);
+        let (Root::Temp(l, _), Some(s)) = (&p.root, &mut self.state) else {
+            return;
+        };
+        spend(self.budget, s.loans.len());
+        let held = |k: &LoanKey| k.holder == Holder::Var(*l);
+        if s.loans.keys().any(held) {
+            own(&mut s.loans, self.budget).retain(|k, _| !held(k));
         }
     }
 
@@ -1275,15 +1282,17 @@ impl<'a> Checker<'a> {
             place,
             mutable: borrow == Some(true),
         });
-        // Cada brazo parte del estado en el que las guardas anteriores han fallado.
+        // Cada brazo parte del estado en el que los anteriores no se han elegido.
         let mut start = self.state.take();
         let mut out: Option<State> = None;
         let mut prov = Vec::new();
         for a in arms {
             if let Some(g) = &a.guard {
-                self.state = start;
+                // Si el patrón no encaja, la guarda ni se evalúa.
+                self.state = start.clone();
                 self.guard(g, &a.pats, subject);
-                start = self.state.take();
+                let failed = self.state.take();
+                self.merge(&mut start, failed);
             }
             let (end, p) = self.branch(&start, |c| {
                 c.scoped(|c| {
@@ -1303,8 +1312,8 @@ impl<'a> Checker<'a> {
         prov
     }
 
-    /// Evalúa una guarda. Mientras tanto el valor examinado sigue prestado al `match`, y el patrón
-    /// captura referencias `&`: los movimientos y los `&mut` se hacen después, si la guarda se cumple.
+    /// Evalúa una guarda. Mientras tanto el valor examinado sigue prestado al `match` y de lo que
+    /// captura el patrón solo se puede leer: el movimiento llega después, si la guarda se cumple.
     fn guard(&mut self, g: &'a TExpr, pats: &'a [TPat], subject: Option<Subject<'_>>) {
         self.scoped(|c| {
             let (bound, mark) = (c.guarded.len(), c.temps);
@@ -1386,8 +1395,7 @@ impl<'a> Checker<'a> {
                         format!("el patrón presta el dato de `{shown}`"),
                     );
                 }
-                let mutable = *mutable && !in_guard;
-                let prov = self.origins(s.local, s.path.clone(), mutable, s.place.span);
+                let prov = self.origins(s.local, s.path.clone(), *mutable, s.place.span);
                 self.hold(*l, prov);
             }
             TPat::Wild | TPat::Range(..) | TPat::Variant(_, None) => {}
