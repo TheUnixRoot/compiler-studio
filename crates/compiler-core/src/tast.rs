@@ -365,3 +365,13 @@ pub enum TPat {
     Range(i64, i64),
     Variant(usize, Option<Box<TPat>>),
 }
+
+impl TPat {
+    pub fn has_bindings(&self) -> bool {
+        match self {
+            TPat::Bind(_) | TPat::BindRef(..) => true,
+            TPat::Variant(_, Some(p)) => p.has_bindings(),
+            _ => false,
+        }
+    }
+}

@@ -316,7 +316,11 @@ impl<'p> Interp<'p> {
         self.tick(1)?;
         self.line = e.span.line;
         Ok(match &e.kind {
-            TExprKind::Int(v) | TExprKind::Len(_, v) => Value::Int(*v),
+            TExprKind::Int(v) => Value::Int(*v),
+            TExprKind::Len(p, n) => {
+                self.locate(p)?;
+                Value::Int(*n)
+            }
             TExprKind::Str(s) => Value::Str(s.clone()),
             TExprKind::Unit => Value::Unit,
             TExprKind::Read(p) => self.read(p)?,
@@ -484,14 +488,18 @@ impl<'p> Interp<'p> {
                 (Some(ptr), v, &p.ty)
             }
         };
-        for a in arms {
+        'arms: for a in arms {
             for pat in &a.pats {
                 if !self.matches(pat, &value, ty, ptr.as_ref()) {
                     continue;
                 }
                 if let Some(g) = &a.guard {
                     if self.int(g)? == 0 {
-                        continue;
+                        if pat.has_bindings() {
+                            continue;
+                        }
+                        // Con otra alternativa la guarda valdría lo mismo.
+                        continue 'arms;
                     }
                 }
                 return self.expr(&a.body);

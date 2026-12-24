@@ -8,8 +8,8 @@
 |------|--------|
 | H0 Workspace | hecho |
 | H1 Frontend + oráculo | hecho |
-| H2 IR + optimizador | en curso |
-| H3 Backends + VMs + invariante de oro | pendiente |
+| H2 IR + optimizador | hecho |
+| H3 Backends + VMs + invariante de oro | en curso |
 | H4 Servidor + API + CLI | pendiente |
 | H5 Web | pendiente |
 | H6 Empaquetado y CI | pendiente |
@@ -32,3 +32,5 @@
   `dmem`, evitando `0xF0–0xFF` (E/S). MIPS no usa `BNE` ni ARM usa `BMI`/`SUBS`, aunque el hardware
   los tenga: la especificación restringe el repertorio.
 - **Valor de retorno de `main`**: `a0` / `$v0` / `r0` al terminar.
+- **Fuzz diferencial**: `tests/common` genera programas aleatorios reproducibles;
+  `FUZZ=n SEED=s cargo test -p compiler-core --test ir` amplía la campaña.

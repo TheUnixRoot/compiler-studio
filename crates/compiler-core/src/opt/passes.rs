@@ -1,0 +1,941 @@
+//! Pases locales a una función. Cada uno devuelve cuántas transformaciones ha hecho.
+
+use super::flow::*;
+use crate::devices::TrapKind;
+use crate::ir::*;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+
+// --- Propagación de copias y direcciones -------------------------------------
+
+/// Copias disponibles: `r` vale lo mismo que el operando.
+type Copies = BTreeMap<Reg, Operand>;
+
+fn kill(c: &mut Copies, d: Reg) {
+    c.remove(&d);
+    c.retain(|_, v| *v != Operand::Reg(d));
+}
+
+fn copies_step(c: &mut Copies, i: &Inst) {
+    if let Some(d) = i.def() {
+        kill(c, d);
+        if let Inst::Copy { src, .. } = i {
+            if *src != Operand::Reg(d) {
+                c.insert(d, *src);
+            }
+        }
+    }
+}
+
+/// Copias que se cumplen a la entrada de cada bloque, llegue por donde llegue.
+fn available_copies(f: &Func) -> Vec<Copies> {
+    let live = liveness(f);
+    let mut at: Vec<Option<Copies>> = vec![None; f.blocks.len()];
+    at[0] = Some(Copies::new());
+    let mut queue: VecDeque<BlockId> = f.rpo().into();
+    let mut queued = vec![true; f.blocks.len()];
+    while let Some(b) = queue.pop_front() {
+        queued[b] = false;
+        let Some(mut c) = at[b].clone() else { continue };
+        for i in &f.blocks[b].insts {
+            copies_step(&mut c, &i.inst);
+        }
+        for s in f.blocks[b].term.succs() {
+            let alive = |r: &Reg, v: &Operand| {
+                live.live_in[s].has(*r) && v.reg().is_none_or(|v| live.live_in[s].has(v))
+            };
+            let changed = match &mut at[s] {
+                None => {
+                    let new = c.iter().filter(|(r, v)| alive(r, v));
+                    at[s] = Some(new.map(|(r, v)| (*r, *v)).collect());
+                    true
+                }
+                Some(old) => {
+                    let n = old.len();
+                    old.retain(|r, v| c.get(r) == Some(v));
+                    n != old.len()
+                }
+            };
+            if changed && !std::mem::replace(&mut queued[s], true) {
+                queue.push_back(s);
+            }
+        }
+    }
+    at.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// Lo que se sabe de un registro de asignación única.
+#[derive(Clone, Copy)]
+enum Known {
+    Same(Operand),
+    /// Dirección de una variable o constante.
+    Address(Addr),
+    /// Otro registro de asignación única más una constante.
+    Plus(Reg, u32),
+}
+
+pub fn propagate(f: &mut Func) -> u32 {
+    let mut n = 0;
+    let defs = def_counts(f);
+    let single = |r: Reg| defs[r as usize] == 1;
+    let mut known: HashMap<Reg, Known> = HashMap::new();
+    for i in f.insts() {
+        let k = match &i.inst {
+            Inst::Copy { dst, src } if single(*dst) && src.reg().is_none_or(single) => {
+                (*dst, Known::Same(*src))
+            }
+            Inst::Lea { dst, addr } if single(*dst) => match addr.base {
+                Base::Reg(r) if !single(r) => continue,
+                Base::Reg(r) => (*dst, Known::Plus(r, addr.off)),
+                _ => (*dst, Known::Address(*addr)),
+            },
+            Inst::Bin {
+                op: Op::Add,
+                dst,
+                a: Operand::Reg(r),
+                b: Operand::Imm(v),
+            } if single(*dst) && single(*r) => (*dst, Known::Plus(*r, *v)),
+            _ => continue,
+        };
+        known.insert(k.0, k.1);
+    }
+    let resolve = |mut o: Operand| {
+        // Las cadenas son acíclicas: cada asignación domina a la siguiente.
+        for _ in 0..64 {
+            match o {
+                Operand::Reg(r) => match known.get(&r) {
+                    Some(Known::Same(s)) => o = *s,
+                    _ => break,
+                },
+                Operand::Imm(_) => break,
+            }
+        }
+        o
+    };
+    let at = available_copies(f);
+    for (b, mut copies) in f.blocks.iter_mut().zip(at) {
+        let value = |copies: &Copies, o: &mut Operand, n: &mut u32| {
+            let mut new = resolve(*o);
+            if let Operand::Reg(r) = new {
+                if let Some(v) = copies.get(&r) {
+                    new = resolve(*v);
+                }
+            }
+            if new != *o {
+                *o = new;
+                *n += 1;
+            }
+        };
+        for x in &mut b.insts {
+            x.inst.operands_mut(|o| value(&copies, o, &mut n));
+            if let Some(a) = x.inst.addr_mut() {
+                for _ in 0..64 {
+                    let Base::Reg(r) = a.base else { break };
+                    let mut o = Operand::Reg(r);
+                    value(&copies, &mut o, &mut n);
+                    let new = match o {
+                        Operand::Imm(v) => Addr::new(Base::Abs, v).plus(a.off),
+                        Operand::Reg(r) => match known.get(&r) {
+                            Some(Known::Address(k)) => k.plus(a.off),
+                            Some(Known::Plus(s, v)) => Addr::new(Base::Reg(*s), *v).plus(a.off),
+                            _ => Addr::new(Base::Reg(r), a.off),
+                        },
+                    };
+                    if new == *a {
+                        break;
+                    }
+                    n += 1;
+                    *a = new;
+                }
+            }
+            // Suma de una dirección o de otra suma y una constante.
+            if let Inst::Bin {
+                op: Op::Add,
+                dst,
+                a: Operand::Reg(r),
+                b: Operand::Imm(v),
+            } = x.inst
+            {
+                let new = match known.get(&r) {
+                    Some(Known::Address(k)) => Inst::Lea {
+                        dst,
+                        addr: k.plus(v),
+                    },
+                    Some(Known::Plus(s, w)) if *s != dst => Inst::Bin {
+                        op: Op::Add,
+                        dst,
+                        a: Operand::Reg(*s),
+                        b: Operand::Imm(v.wrapping_add(*w)),
+                    },
+                    _ => {
+                        copies_step(&mut copies, &x.inst);
+                        continue;
+                    }
+                };
+                n += 1;
+                x.inst = new;
+            }
+            // `p + 0` es una copia; una dirección absoluta, una constante.
+            if let Inst::Lea { dst, addr } = x.inst {
+                let src = match addr.base {
+                    Base::Reg(r) if addr.off == 0 => Some(Operand::Reg(r)),
+                    Base::Abs => Some(Operand::Imm(addr.off)),
+                    _ => None,
+                };
+                if let Some(src) = src {
+                    n += 1;
+                    x.inst = Inst::Copy { dst, src };
+                }
+            }
+            copies_step(&mut copies, &x.inst);
+        }
+        b.term.operands_mut(|o| value(&copies, o, &mut n));
+    }
+    n + coalesce(f)
+}
+
+/// `t = a + b; …; x = t` → `x = a + b`, si `t` no se usa en ningún otro sitio.
+fn coalesce(f: &mut Func) -> u32 {
+    let defs = def_counts(f);
+    let mut uses = vec![0u32; f.regs.len()];
+    for b in &f.blocks {
+        b.insts
+            .iter()
+            .for_each(|i| i.inst.uses(|r| uses[r as usize] += 1));
+        b.term.uses(|r| uses[r as usize] += 1);
+    }
+    let mut n = 0;
+    for b in &mut f.blocks {
+        for j in 0..b.insts.len() {
+            let Inst::Copy {
+                dst: x,
+                src: Operand::Reg(t),
+            } = b.insts[j].inst
+            else {
+                continue;
+            };
+            if x == t || defs[t as usize] != 1 || uses[t as usize] != 1 {
+                continue;
+            }
+            let mut found = None;
+            for i in (0..j).rev() {
+                let inst = &b.insts[i].inst;
+                if inst.def() == Some(t) {
+                    found = Some(i);
+                    break;
+                }
+                let mut touched = inst.def() == Some(x);
+                inst.uses(|r| touched |= r == x);
+                if touched {
+                    break;
+                }
+            }
+            if let Some(i) = found {
+                if let Some(d) = b.insts[i].inst.def_mut() {
+                    *d = x;
+                }
+                // Queda `x = x`, que se borra a continuación.
+                b.insts[j].inst = Inst::Copy {
+                    dst: x,
+                    src: Operand::Reg(x),
+                };
+                n += 1;
+            }
+        }
+        b.insts
+            .retain(|i| !matches!(i.inst, Inst::Copy { dst, src } if src == Operand::Reg(dst)));
+    }
+    n
+}
+
+// --- Plegado de constantes y álgebra -----------------------------------------
+
+/// Nueva forma de una operación.
+enum Simpler {
+    Value(Operand),
+    Op(Op, Operand, Operand),
+}
+
+fn simplify(op: Op, a: Operand, b: Operand) -> Option<Simpler> {
+    use Operand::{Imm, Reg};
+    use Simpler::Value;
+    let zero = Value(Imm(0));
+    if let (Imm(x), Imm(y)) = (a, b) {
+        return op.eval(x, y).map(|v| Value(Imm(v)));
+    }
+    if let (Imm(_), Reg(_)) = (a, b) {
+        if op.commutes() {
+            return Some(Simpler::Op(op, b, a));
+        }
+        return match (op, a) {
+            (Op::Shl | Op::Shr | Op::Sar | Op::Div | Op::DivU | Op::Rem | Op::RemU, Imm(0)) => {
+                Some(zero)
+            }
+            (Op::Set(Cond::GeU), Imm(0)) => Some(Simpler::Op(Op::Set(Cond::Eq), b, a)),
+            (Op::Set(Cond::LtU), Imm(0)) => Some(Simpler::Op(Op::Set(Cond::Ne), b, a)),
+            _ => None,
+        };
+    }
+    if a == b {
+        return match op {
+            Op::Sub | Op::Xor => Some(zero),
+            Op::And | Op::Or => Some(Value(a)),
+            Op::Set(c) => Some(Value(Imm(c.eval(0, 0) as u32))),
+            _ => None,
+        };
+    }
+    let Imm(v) = b else { return None };
+    let log = v.is_power_of_two().then(|| Imm(v.trailing_zeros()));
+    Some(match (op, v) {
+        (Op::Add | Op::Sub | Op::Or | Op::Xor | Op::Shl | Op::Shr | Op::Sar, 0) => Value(a),
+        (Op::Set(Cond::GeU), 0) => Value(Imm(1)),
+        (Op::Set(Cond::LtU), 0) | (Op::Mul | Op::And, 0) => zero,
+        (Op::Set(Cond::LtU), 1) => Simpler::Op(Op::Set(Cond::Eq), a, Imm(0)),
+        (Op::Set(Cond::GeU), 1) => Simpler::Op(Op::Set(Cond::Ne), a, Imm(0)),
+        (Op::Mul | Op::Div | Op::DivU, 1) | (Op::And, u32::MAX) => Value(a),
+        (Op::Rem | Op::RemU, 1) | (Op::Rem, u32::MAX) => zero,
+        (Op::Or, u32::MAX) => Value(b),
+        (Op::Mul | Op::Div, u32::MAX) => Simpler::Op(Op::Sub, Imm(0), a),
+        (Op::Sub, v) => Simpler::Op(Op::Add, a, Imm(v.wrapping_neg())),
+        (Op::Shl | Op::Shr | Op::Sar, v) if v > 31 => Simpler::Op(op, a, Imm(v & 31)),
+        (Op::Mul, _) => Simpler::Op(Op::Shl, a, log?),
+        (Op::DivU, _) => Simpler::Op(Op::Shr, a, log?),
+        (Op::RemU, _) => {
+            log?;
+            Simpler::Op(Op::And, a, Imm(v - 1))
+        }
+        _ => return None,
+    })
+}
+
+/// Comparación que calcula `r`, si sigue siendo válida en `block[at]`.
+fn comparison(
+    b: &Block,
+    at: usize,
+    r: Reg,
+    defs: &[u32],
+    global: &HashMap<Reg, (Cond, Operand, Operand)>,
+) -> Option<(Cond, Operand, Operand)> {
+    let single = |o: Operand| o.reg().is_none_or(|r| defs[r as usize] == 1);
+    for i in (0..at).rev() {
+        let inst = &b.insts[i].inst;
+        if inst.def() != Some(r) {
+            continue;
+        }
+        let Inst::Bin {
+            op: Op::Set(c),
+            a,
+            b: y,
+            ..
+        } = *inst
+        else {
+            return None;
+        };
+        // Sus operandos no pueden haber cambiado desde entonces.
+        let changed = |o: Operand| {
+            o.reg()
+                .is_some_and(|r| b.insts[i..at].iter().any(|x| x.inst.def() == Some(r)))
+        };
+        return (!changed(a) && !changed(y)).then_some((c, a, y));
+    }
+    if defs[r as usize] != 1 {
+        return None;
+    }
+    let (c, a, y) = *global.get(&r)?;
+    (single(a) && single(y)).then_some((c, a, y))
+}
+
+pub fn fold(f: &mut Func) -> u32 {
+    let mut n = 0;
+    let defs = def_counts(f);
+    let mut sets = HashMap::new();
+    for i in f.insts() {
+        if let Inst::Bin {
+            op: Op::Set(c),
+            dst,
+            a,
+            b,
+        } = i.inst
+        {
+            sets.insert(dst, (c, a, b));
+        }
+    }
+    for b in &mut f.blocks {
+        for i in 0..b.insts.len() {
+            // Varias simplificaciones pueden encadenarse.
+            for _ in 0..4 {
+                let Inst::Bin { op, dst, a, b: y } = b.insts[i].inst else {
+                    break;
+                };
+                let mut new = simplify(op, a, y);
+                if new.is_none() {
+                    // `(a < b) == 0`, `(a < b) ^ 1`, `(a < b) != 0`.
+                    let invert = match (op, y) {
+                        (Op::Set(Cond::Eq), Operand::Imm(0)) | (Op::Xor, Operand::Imm(1)) => true,
+                        (Op::Set(Cond::Ne), Operand::Imm(0)) => false,
+                        _ => break,
+                    };
+                    let Some(r) = a.reg() else { break };
+                    let Some((c, x, y)) = comparison(b, i, r, &defs, &sets) else {
+                        break;
+                    };
+                    let c = if invert { c.negate() } else { c };
+                    new = Some(Simpler::Op(Op::Set(c), x, y));
+                }
+                b.insts[i].inst = match new {
+                    Some(Simpler::Value(src)) => Inst::Copy { dst, src },
+                    Some(Simpler::Op(op, a, b)) => Inst::Bin { op, dst, a, b },
+                    None => break,
+                };
+                n += 1;
+            }
+        }
+        // Comprobaciones con operandos constantes.
+        let mut stop = None;
+        b.insts.retain(|i| {
+            let (ok, kind) = match &i.inst {
+                Inst::Bounds {
+                    idx: Operand::Imm(v),
+                    len,
+                } => (v < len, TrapKind::IndexOutOfBounds),
+                Inst::NonZero {
+                    src: Operand::Imm(v),
+                } => (*v != 0, TrapKind::DivisionByZero),
+                _ => return true,
+            };
+            n += 1;
+            if !ok && stop.is_none() {
+                stop = Some((kind, i.line));
+            }
+            // La que falla se conserva para localizarla.
+            !ok
+        });
+        if let Some((kind, line)) = stop {
+            let bad = |i: &Instr| {
+                matches!(
+                    i.inst,
+                    Inst::Bounds {
+                        idx: Operand::Imm(_),
+                        ..
+                    } | Inst::NonZero {
+                        src: Operand::Imm(_)
+                    }
+                )
+            };
+            let at = b.insts.iter().position(bad).unwrap_or(0);
+            b.insts.truncate(at);
+            b.term = Term::Trap(kind);
+            b.term_line = line;
+        }
+        n += fold_branch(b, &defs, &sets);
+    }
+    n
+}
+
+fn fold_branch(b: &mut Block, defs: &[u32], sets: &HashMap<Reg, (Cond, Operand, Operand)>) -> u32 {
+    let mut n = 0;
+    for _ in 0..4 {
+        let Term::Br {
+            cond,
+            a,
+            b: y,
+            then,
+            els,
+        } = b.term
+        else {
+            break;
+        };
+        let new = match simplify(Op::Set(cond), a, y) {
+            _ if then == els => Term::Jump(then),
+            Some(Simpler::Value(Operand::Imm(v))) => Term::Jump(if v != 0 { then } else { els }),
+            Some(Simpler::Op(Op::Set(cond), a, b)) => Term::Br {
+                cond,
+                a,
+                b,
+                then,
+                els,
+            },
+            _ => {
+                let (Operand::Reg(r), Operand::Imm(0), Cond::Eq | Cond::Ne) = (a, y, cond) else {
+                    break;
+                };
+                let Some((c, a, y)) = comparison(b, b.insts.len(), r, defs, sets) else {
+                    break;
+                };
+                Term::Br {
+                    cond: if cond == Cond::Ne { c } else { c.negate() },
+                    a,
+                    b: y,
+                    then,
+                    els,
+                }
+            }
+        };
+        b.term = new;
+        n += 1;
+    }
+    n
+}
+
+/// Lectura de una posición fija de un array constante.
+pub fn load_globals(m: &mut Module) -> u32 {
+    let mut n = 0;
+    for i in m
+        .fns
+        .iter_mut()
+        .flat_map(|f| &mut f.blocks)
+        .flat_map(|b| &mut b.insts)
+    {
+        let Inst::Load {
+            dst,
+            addr: Addr {
+                base: Base::Global(g),
+                off,
+            },
+        } = i.inst
+        else {
+            continue;
+        };
+        let word = m.globals[g].words.get(off as usize / 4);
+        i.inst = match word {
+            Some(Word::Int(v)) => Inst::Copy {
+                dst,
+                src: Operand::Imm(*v),
+            },
+            Some(Word::Str(id)) => Inst::Str { dst, id: *id },
+            None => continue,
+        };
+        n += 1;
+    }
+    n
+}
+
+// --- Variables a registros ---------------------------------------------------
+
+/// Sustituye por registros las variables en memoria cuya dirección no se usa.
+pub fn promote(f: &mut Func) -> u32 {
+    let escaped = escaped_slots(f);
+    let mut regs: HashMap<(SlotId, u32), Reg> = HashMap::new();
+    let mut names: Vec<Arc<str>> = std::mem::take(&mut f.regs);
+    let mut n = 0;
+    for x in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        let Some(Addr {
+            base: Base::Slot(s),
+            off,
+        }) = x.inst.addr().copied()
+        else {
+            continue;
+        };
+        if escaped[s] {
+            continue;
+        }
+        let slot = &f.slots[s];
+        let r = *regs.entry((s, off)).or_insert_with(|| {
+            names.push(if slot.words == 1 || slot.name.is_empty() {
+                slot.name.clone()
+            } else {
+                format!("{}_{}", slot.name, off / 4).into()
+            });
+            names.len() as Reg - 1
+        });
+        x.inst = match x.inst {
+            Inst::Load { dst, .. } => Inst::Copy {
+                dst,
+                src: Operand::Reg(r),
+            },
+            Inst::Store { src, .. } => Inst::Copy { dst: r, src },
+            _ => continue,
+        };
+        n += 1;
+    }
+    f.regs = names;
+    n
+}
+
+// --- Subexpresiones comunes --------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Bin(Op, Operand, Operand),
+    Lea(Addr),
+    Str(StrId),
+    Mem(Addr),
+}
+
+impl Key {
+    fn mentions(&self, r: Reg) -> bool {
+        let r = Operand::Reg(r);
+        match self {
+            Key::Bin(_, a, b) => *a == r || *b == r,
+            Key::Lea(a) | Key::Mem(a) => matches!(a.base, Base::Reg(b) if Operand::Reg(b) == r),
+            Key::Str(_) => false,
+        }
+    }
+}
+
+type Table = HashMap<Key, Operand>;
+
+fn forget_reg(t: &mut Table, r: Reg) {
+    t.retain(|k, v| *v != Operand::Reg(r) && !k.mentions(r));
+}
+
+/// Olvida lo que pudo cambiar al escribir en `to` (o en cualquier sitio accesible, si es `None`).
+fn forget_memory(t: &mut Table, to: Option<Addr>, escaped: &[bool]) {
+    t.retain(|k, _| {
+        let Key::Mem(a) = k else { return true };
+        match (a.base, to.map(|t| t.base)) {
+            (Base::Global(_), _) => false,
+            (Base::Slot(s), Some(Base::Slot(d))) => s != d || Some(a.off) != to.map(|t| t.off),
+            (Base::Slot(s), _) => !escaped[s],
+            (Base::Reg(r), Some(Base::Reg(d))) if r == d => Some(a.off) != to.map(|t| t.off),
+            (Base::Reg(_), Some(Base::Slot(d))) => !escaped[d],
+            (Base::Abs, Some(Base::Abs)) => Some(a.off) != to.map(|t| t.off),
+            _ => false,
+        }
+    });
+}
+
+pub fn cse(f: &mut Func) -> u32 {
+    let escaped = escaped_slots(f);
+    let preds = f.preds();
+    let mut done: Vec<Option<Table>> = vec![None; f.blocks.len()];
+    let mut n = 0;
+    for b in f.rpo() {
+        // Con un único predecesor, lo que valía a su salida sigue valiendo aquí.
+        let mut t = match preds[b][..] {
+            [p] => done[p].clone().unwrap_or_default(),
+            _ => Table::new(),
+        };
+        for x in &mut f.blocks[b].insts {
+            let key = match &x.inst {
+                Inst::Bin { op, a, b, .. } => Some(Key::Bin(*op, *a, *b)),
+                Inst::Lea { addr, .. } => Some(Key::Lea(*addr)),
+                Inst::Str { id, .. } => Some(Key::Str(*id)),
+                Inst::Load { addr, .. } => Some(Key::Mem(*addr)),
+                _ => None,
+            };
+            if let (Some(k), Some(dst)) = (key, x.inst.def()) {
+                if let Some(v) = t.get(&k) {
+                    let src = *v;
+                    x.inst = Inst::Copy { dst, src };
+                    forget_reg(&mut t, dst);
+                    n += 1;
+                } else {
+                    forget_reg(&mut t, dst);
+                    if !k.mentions(dst) {
+                        t.insert(k, Operand::Reg(dst));
+                    }
+                }
+                continue;
+            }
+            match &x.inst {
+                Inst::Store { addr, src } => {
+                    forget_memory(&mut t, Some(*addr), &escaped);
+                    t.insert(Key::Mem(*addr), *src);
+                }
+                Inst::Call { .. } => forget_memory(&mut t, None, &escaped),
+                _ => {}
+            }
+            if let Some(d) = x.inst.def() {
+                forget_reg(&mut t, d);
+            }
+        }
+        done[b] = Some(t);
+    }
+    n
+}
+
+// --- Rangos ------------------------------------------------------------------
+
+pub fn use_ranges(f: &mut Func) -> u32 {
+    let entry = ranges(f);
+    let mut n = 0;
+    for (b, s) in f.blocks.iter_mut().zip(entry) {
+        let Some(mut s) = s else { continue };
+        b.insts.retain_mut(|x| {
+            let mut keep = true;
+            match &mut x.inst {
+                Inst::Bounds { idx, len } => {
+                    let r = s.get(*idx);
+                    keep = !(r.lo >= 0 && r.hi < *len as i64);
+                }
+                Inst::NonZero { src } => keep = s.get(*src).contains(0),
+                Inst::Bin { op, a, b, .. } => {
+                    let positive = s.get(*a).non_negative();
+                    let new = match (*op, b.imm()) {
+                        (Op::Div, Some(v)) if positive && v.is_power_of_two() => Op::DivU,
+                        (Op::Rem, Some(v)) if positive && v.is_power_of_two() => Op::RemU,
+                        (Op::Sar, _) if positive => Op::Shr,
+                        (Op::Set(Cond::LtU), _) if positive && s.get(*b).non_negative() => {
+                            Op::Set(Cond::Lt)
+                        }
+                        (Op::Set(Cond::GeU), _) if positive && s.get(*b).non_negative() => {
+                            Op::Set(Cond::Ge)
+                        }
+                        (op, _) => op,
+                    };
+                    if new != *op {
+                        *op = new;
+                        n += 1;
+                    }
+                }
+                _ => {}
+            }
+            s.step(&x.inst);
+            if let Inst::Bin { dst, .. } = x.inst {
+                if let Some(v) = s.get(Operand::Reg(dst)).value() {
+                    x.inst = Inst::Copy {
+                        dst,
+                        src: Operand::Imm(v),
+                    };
+                    n += 1;
+                }
+            }
+            n += !keep as u32;
+            keep
+        });
+        if let Term::Br {
+            cond,
+            a,
+            b: y,
+            then,
+            els,
+        } = &mut b.term
+        {
+            if let Some(v) = s.decide(*cond, *a, *y) {
+                b.term = Term::Jump(if v { *then } else { *els });
+                n += 1;
+            } else if s.get(*a).non_negative() && s.get(*y).non_negative() {
+                let new = match *cond {
+                    Cond::LtU => Cond::Lt,
+                    Cond::GeU => Cond::Ge,
+                    c => c,
+                };
+                n += (new != *cond) as u32;
+                *cond = new;
+            }
+        }
+    }
+    n
+}
+
+// --- Código muerto y grafo de flujo ------------------------------------------
+
+pub fn dead_code(f: &mut Func) -> u32 {
+    let mut n = 0;
+    // Escrituras en variables que nadie lee.
+    let mut read = escaped_slots(f);
+    for i in f.insts() {
+        if let Inst::Load {
+            addr: Addr {
+                base: Base::Slot(s),
+                ..
+            },
+            ..
+        } = i.inst
+        {
+            read[s] = true;
+        }
+    }
+    let live = liveness(f);
+    for (b, out) in f.blocks.iter_mut().zip(live.live_out) {
+        let mut live = out;
+        b.term.uses(|r| live.add(r));
+        let mut keep = vec![true; b.insts.len()];
+        for (i, x) in b.insts.iter_mut().enumerate().rev() {
+            let dead = x.inst.def().is_some_and(|d| !live.has(d));
+            let lost = matches!(&x.inst, Inst::Store { addr: Addr { base: Base::Slot(s), .. }, .. }
+                if !read[*s]);
+            if lost || dead && x.inst.is_pure() {
+                keep[i] = false;
+                n += 1;
+                continue;
+            }
+            if let (true, Inst::Call { dst, .. }) = (dead, &mut x.inst) {
+                *dst = None;
+                n += 1;
+            }
+            if let Some(d) = x.inst.def() {
+                live.remove(d);
+            }
+            x.inst.uses(|r| live.add(r));
+        }
+        let mut it = keep.iter();
+        b.insts.retain(|_| *it.next().unwrap_or(&true));
+    }
+    n
+}
+
+pub fn simplify_cfg(f: &mut Func) -> u32 {
+    let mut n = 0;
+    // Saltar directamente al final de una cadena de bloques vacíos.
+    let forward: Vec<BlockId> = (0..f.blocks.len())
+        .map(|b| {
+            let mut t = b;
+            for _ in 0..f.blocks.len() {
+                match &f.blocks[t] {
+                    Block {
+                        insts,
+                        term: Term::Jump(next),
+                        ..
+                    } if insts.is_empty() && *next != t => t = *next,
+                    _ => break,
+                }
+            }
+            t
+        })
+        .collect();
+    for b in &mut f.blocks {
+        b.term.map_succs(|t| {
+            n += (forward[t] != t) as u32;
+            forward[t]
+        });
+        if let Term::Br { then, els, .. } = b.term {
+            if then == els {
+                b.term = Term::Jump(then);
+                n += 1;
+            }
+        }
+    }
+    // Unir cada bloque con su único sucesor si este no tiene más predecesores.
+    let mut preds: Vec<usize> = f.preds().iter().map(Vec::len).collect();
+    let mut reachable = vec![false; f.blocks.len()];
+    for b in f.rpo() {
+        reachable[b] = true;
+    }
+    for (b, r) in reachable.iter().enumerate() {
+        if !r {
+            f.blocks[b].term.succs().for_each(|s| preds[s] -= 1);
+        }
+    }
+    for b in 0..f.blocks.len() {
+        if !reachable[b] {
+            continue;
+        }
+        while let Term::Jump(t) = f.blocks[b].term {
+            if t == b || preds[t] != 1 {
+                break;
+            }
+            let next = std::mem::replace(
+                &mut f.blocks[t],
+                Block {
+                    insts: Vec::new(),
+                    term: Term::Ret(None),
+                    term_line: 0,
+                },
+            );
+            reachable[t] = false;
+            let cur = &mut f.blocks[b];
+            cur.insts.extend(next.insts);
+            cur.term = next.term;
+            cur.term_line = next.term_line;
+            n += 1;
+        }
+    }
+    // Quitar los inalcanzables y ordenar: cada bloque, a ser posible, tras quien salta a él.
+    let order = layout(f);
+    let mut map = vec![0; f.blocks.len()];
+    for (new, old) in order.iter().enumerate() {
+        map[*old] = new;
+    }
+    let mut old: Vec<Option<Block>> = std::mem::take(&mut f.blocks)
+        .into_iter()
+        .map(Some)
+        .collect();
+    f.blocks = order.iter().filter_map(|b| old[*b].take()).collect();
+    for b in &mut f.blocks {
+        b.term.map_succs(|t| map[t]);
+    }
+    n
+}
+
+/// Orden de los bloques alcanzables. Prefiere que el sucesor vaya justo detrás; los que solo
+/// abortan van al final.
+fn layout(f: &Func) -> Vec<BlockId> {
+    let rpo = f.rpo();
+    let mut placed = vec![false; f.blocks.len()];
+    let mut out = Vec::with_capacity(rpo.len());
+    let mut last = Vec::new();
+    for &start in &rpo {
+        let mut b = start;
+        while !placed[b] {
+            placed[b] = true;
+            if b != 0 && matches!(f.blocks[b].term, Term::Trap(_)) {
+                last.push(b);
+                break;
+            }
+            out.push(b);
+            let next = match f.blocks[b].term {
+                Term::Jump(t) => Some(t),
+                Term::Br { then, els, .. } => [then, els]
+                    .into_iter()
+                    .find(|t| !placed[*t] && !matches!(f.blocks[*t].term, Term::Trap(_))),
+                _ => None,
+            };
+            match next {
+                Some(t) => b = t,
+                None => break,
+            }
+        }
+    }
+    out.extend(last);
+    out
+}
+
+/// Repite la condición al final del bucle: ahorra un salto por vuelta. Con `compact`, solo si la
+/// primera comprobación va a desaparecer.
+pub fn rotate_loops(f: &mut Func, compact: bool) -> u32 {
+    const MAX_HEADER: usize = 4;
+    let mut n = 0;
+    let states = if compact { ranges(f) } else { Vec::new() };
+    let preds = f.preds();
+    let rpo = f.rpo();
+    let mut rank = vec![usize::MAX; f.blocks.len()];
+    for (i, b) in rpo.iter().enumerate() {
+        rank[*b] = i;
+    }
+    for &h in &rpo {
+        let head = &f.blocks[h];
+        let Term::Br { cond, a, b, .. } = head.term else {
+            continue;
+        };
+        if head.insts.len() > MAX_HEADER {
+            continue;
+        }
+        let back: Vec<BlockId> = preds[h]
+            .iter()
+            .copied()
+            .filter(|p| *p != h && rank[*p] > rank[h] && rank[*p] != usize::MAX)
+            .filter(|p| f.blocks[*p].term == Term::Jump(h))
+            .collect();
+        if back.is_empty() {
+            continue;
+        }
+        if compact {
+            // ¿Se sabe el resultado de la primera comprobación?
+            let decided = preds[h].iter().filter(|p| !back.contains(p)).all(|p| {
+                let Some(mut s) = states[*p].clone() else {
+                    return true;
+                };
+                for i in &f.blocks[*p].insts {
+                    s.step(&i.inst);
+                }
+                for i in &head.insts {
+                    s.step(&i.inst);
+                }
+                s.decide(cond, a, b).is_some()
+            });
+            if !decided || back.len() > 1 {
+                continue;
+            }
+        }
+        let head = head.clone();
+        for p in back {
+            f.blocks[p].insts.extend(head.insts.iter().cloned());
+            f.blocks[p].term = head.term.clone();
+            f.blocks[p].term_line = head.term_line;
+            n += 1;
+        }
+    }
+    n
+}
