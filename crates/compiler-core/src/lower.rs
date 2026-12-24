@@ -6,6 +6,7 @@
 use crate::ast::BinOp;
 use crate::devices::{PrintKind, TrapKind};
 use crate::ir::*;
+use crate::sema::is_literal;
 use crate::tast::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -211,23 +212,52 @@ fn simple_place(p: &Place) -> bool {
     root && p.proj.iter().all(index)
 }
 
+/// ¿Puede escribir en memoria calcular dónde está `p`?
+fn place_writes(p: &Place) -> bool {
+    let index = |p: &Proj| matches!(&p.kind, ProjKind::Index(i, _) if writes_memory(i));
+    matches!(&p.root, Root::Temp(_, e) if writes_memory(e)) || p.proj.iter().any(index)
+}
+
 /// ¿Puede `e` escribir en memoria?
 fn writes_memory(e: &TExpr) -> bool {
-    let place = |p: &Place| {
-        let root = matches!(&p.root, Root::Temp(_, e) if writes_memory(e));
-        root || p
-            .proj
-            .iter()
-            .any(|p| matches!(&p.kind, ProjKind::Index(i, _) if writes_memory(i)))
-    };
     match &e.kind {
         TExprKind::Int(_) | TExprKind::Str(_) | TExprKind::Unit => false,
-        TExprKind::Read(p) | TExprKind::Len(p, _) | TExprKind::Ref(_, p) => place(p),
+        TExprKind::Read(p) | TExprKind::Len(p, _) | TExprKind::Ref(_, p) => place_writes(p),
         TExprKind::Unary(_, a) | TExprKind::Cast(a) => writes_memory(a),
         TExprKind::Binary(_, a, b) | TExprKind::And(a, b) | TExprKind::Or(a, b) => {
             writes_memory(a) || writes_memory(b)
         }
         _ => true,
+    }
+}
+
+/// ¿Hay algún valor que encaje en los dos patrones?
+fn overlap(a: &TPat, b: &TPat) -> bool {
+    match (a, b) {
+        (TPat::Range(a, b), TPat::Range(c, d)) => a <= d && c <= b,
+        (TPat::Variant(i, a), TPat::Variant(j, b)) => {
+            let inner = a.as_ref().zip(b.as_ref());
+            i == j && inner.is_none_or(|(a, b)| overlap(a, b))
+        }
+        _ => true,
+    }
+}
+
+/// ¿Hay que volver a evaluar la guarda con otra alternativa del mismo brazo? Solo se nota si tiene
+/// efectos.
+fn retries_guard(arm: &TArm) -> bool {
+    let repeated = |(k, p): (usize, &TPat)| arm.pats[k + 1..].iter().any(|q| overlap(p, q));
+    arm.guard.as_ref().is_some_and(writes_memory) && arm.pats.iter().enumerate().any(repeated)
+}
+
+/// Temporal al que apunta `e`, si es una referencia compartida a un literal.
+fn shared_literal(e: &TExpr) -> Option<LocalId> {
+    match &e.kind {
+        TExprKind::Ref(false, p) => match &p.root {
+            Root::Temp(l, v) if is_literal(v) => Some(*l),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -293,7 +323,10 @@ impl<'a, 'p> FnCx<'a, 'p> {
             _ => None,
         };
         c.end(Term::Ret(v));
-        c.close(0);
+        let end = c.tick();
+        for s in c.f.slots.iter_mut().filter(|s| s.life.1 == 0) {
+            s.life.1 = end;
+        }
         c.f
     }
 
@@ -402,6 +435,23 @@ impl<'a, 'p> FnCx<'a, 'p> {
         };
         self.homes[l] = Some(h);
         h
+    }
+
+    /// El temporal de `&literal` vive toda la función: `sema` deja que la referencia acabe en
+    /// cualquier variable, también en una de fuera de un bucle.
+    fn keep_literal(&mut self, l: LocalId) {
+        // Un argumento ya tiene su sitio; ver `call`.
+        if self.homes[l].is_some() {
+            return;
+        }
+        if let Home::Mem(Addr {
+            base: Base::Slot(s),
+            ..
+        }) = self.home(l)
+        {
+            self.open.pop();
+            self.f.slots[s].life = (0, 0);
+        }
     }
 
     fn write_home(&mut self, h: Home, src: Operand) {
@@ -825,6 +875,9 @@ impl<'a, 'p> FnCx<'a, 'p> {
                 }
             }
             TExprKind::Ref(_, p) => {
+                if let Some(l) = shared_literal(e) {
+                    self.keep_literal(l);
+                }
                 let loc = self.place(p);
                 let a = self.address(loc);
                 let v = self.lea(a);
@@ -925,7 +978,13 @@ impl<'a, 'p> FnCx<'a, 'p> {
         let line = v.span.line;
         if p.ty.is_aggregate() {
             let from = match &v.kind {
-                TExprKind::Read(src) if simple_place(p) => self.place(src),
+                // Basta la dirección si el valor no puede cambiar mientras se calcula el destino.
+                TExprKind::Read(src)
+                    if simple_place(p)
+                        && (matches!(src.root, Root::Const(_)) || !place_writes(p)) =>
+                {
+                    self.place(src)
+                }
                 _ => {
                     let tmp = self.slot("".into(), words);
                     self.expr(v, Dest::Mem(tmp));
@@ -990,6 +1049,10 @@ impl<'a, 'p> FnCx<'a, 'p> {
                 let v = self.lea(addr);
                 ops.push(v);
             } else {
+                // Nadie puede guardar la referencia: muere al volver la llamada.
+                if let Some(l) = shared_literal(a) {
+                    self.home(l);
+                }
                 let later: Vec<&TExpr> = later.iter().collect();
                 let v = self.scalar_before(a, &later);
                 ops.push(v);
@@ -1185,14 +1248,27 @@ impl<'a, 'p> FnCx<'a, 'p> {
             let next = self.block();
             let count = arm.pats.len();
             let hit = self.block();
+            // Para seguir tras una guarda que falla hay que saber por qué alternativa se llegó.
+            let retry = retries_guard(arm);
+            let which = retry.then(|| self.f.new_reg());
+            let mut misses = Vec::new();
             for (k, pat) in arm.pats.iter().enumerate() {
                 let miss = if k + 1 == count { next } else { self.block() };
                 self.line = arm.body.span.line;
+                let here = if retry { self.block() } else { hit };
                 if last && k + 1 == count {
-                    self.jump(hit);
+                    self.jump(here);
                 } else {
-                    self.test(pat, &subject, hit, miss);
+                    self.test(pat, &subject, here, miss);
                 }
+                if let Some(dst) = which {
+                    self.start(here);
+                    let src = Operand::Imm(k as u32);
+                    self.emit(Inst::Copy { dst, src });
+                    self.jump(hit);
+                    self.reached[miss] |= k + 1 < count;
+                }
+                misses.push(miss);
                 self.start(miss);
             }
             self.start(hit);
@@ -1200,7 +1276,18 @@ impl<'a, 'p> FnCx<'a, 'p> {
             if let [pat] = &arm.pats[..] {
                 self.bind(pat, &subject);
             }
-            self.arm(arm, next, end, dest);
+            let miss = if retry { self.block() } else { next };
+            self.arm(arm, miss, end, dest);
+            if let Some(which) = which {
+                self.start(miss);
+                for (k, miss) in misses[..count - 1].iter().enumerate() {
+                    let other = self.block();
+                    let k = Operand::Imm(k as u32);
+                    self.branch(Cond::Eq, Operand::Reg(which), k, *miss, other);
+                    self.start(other);
+                }
+                self.jump(next);
+            }
             self.start(next);
         }
         self.end(Term::Trap(TrapKind::MemoryFault));

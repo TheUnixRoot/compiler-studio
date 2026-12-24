@@ -196,8 +196,10 @@ fn splice(f: &mut Func, block: BlockId, i: usize, callee: Func) {
         });
     }
     f.blocks.push(after);
-    if !callee.slots.is_empty() {
-        delay(f, at, duration(&callee));
+    // También cuentan las llamadas que quedan: si se integran luego, sus variables irán ahí.
+    let time = duration(&callee);
+    if time > 0 {
+        delay(f, at, time);
     }
     f.regs.extend(callee.regs);
     f.slots.extend(callee.slots.into_iter().map(|s| Slot {

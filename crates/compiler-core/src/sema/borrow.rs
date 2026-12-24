@@ -1289,11 +1289,14 @@ impl<'a> Checker<'a> {
         let mut prov = Vec::new();
         for a in arms {
             if let Some(g) = &a.guard {
-                // Si el patrón no encaja, la guarda ni se evalúa.
-                self.state = start.clone();
-                self.guard(g, &a.pats, subject);
-                let failed = self.state.take();
-                self.merge(&mut start, failed);
+                // Si el patrón no encaja, la guarda ni se evalúa. Con varias alternativas puede
+                // evaluarse más de una vez.
+                for _ in 0..a.pats.len().min(2) {
+                    self.state = start.clone();
+                    self.guard(g, &a.pats, subject);
+                    let failed = self.state.take();
+                    self.merge(&mut start, failed);
+                }
             }
             let (end, p) = self.branch(&start, |c| {
                 c.scoped(|c| {
@@ -1405,7 +1408,7 @@ impl<'a> Checker<'a> {
 }
 
 /// Valor formado solo por literales: siempre es el mismo.
-fn is_literal(e: &TExpr) -> bool {
+pub(crate) fn is_literal(e: &TExpr) -> bool {
     match &e.kind {
         TExprKind::Int(_) | TExprKind::Str(_) => true,
         TExprKind::Unary(_, a) | TExprKind::Cast(a) | TExprKind::Repeat(a, _) => is_literal(a),

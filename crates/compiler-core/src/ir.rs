@@ -538,6 +538,11 @@ impl Module {
 /// Vive durante todo el programa.
 pub const FOREVER: (u64, u64) = (0, u64::MAX);
 
+/// ¿Hay algún instante común? Si no, las dos variables pueden compartir sitio.
+fn coincide(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
 #[derive(Clone)]
 struct Placed {
     at: u32,
@@ -557,7 +562,7 @@ impl Layout {
             if p.at >= at.saturating_add(words) {
                 break;
             }
-            if p.life.0 < life.1 && life.0 < p.life.1 {
+            if coincide(p.life, life) {
                 at = at.max(p.at + p.words);
             }
         }
@@ -817,6 +822,15 @@ struct Frame {
     ret: Option<Reg>,
 }
 
+/// Variable de un marco activo.
+struct Var {
+    life: (u64, u64),
+    /// Cuándo se escribió por última vez.
+    written: u64,
+    /// Variables de su marco.
+    frame: Range<usize>,
+}
+
 struct Machine<'m> {
     m: &'m Module,
     /// Desplazamiento en palabras de cada variable en su marco.
@@ -824,10 +838,17 @@ struct Machine<'m> {
     globals: Vec<u32>,
     global_at: Vec<u32>,
     stack: Vec<u32>,
+    /// De quién es cada palabra de la pila y cuándo se escribió.
+    owner: Vec<(usize, u64)>,
+    vars: Vec<Var>,
+    writes: u64,
     dev: Devices,
 }
 
-/// Ejecuta la IR con un máximo de `max_steps` instrucciones.
+/// Ejecuta la IR con un máximo de `max_steps` instrucciones; solo se usa en los tests.
+///
+/// Cada variable tiene aquí su propio sitio, pero leer una después de escribir en otra con la que
+/// podría compartirlo (ver `Slot::life`) es un error: en un destino real se habría perdido su valor.
 pub fn run(m: &Module, platform: Platform, max_steps: u64) -> Outcome {
     let mut vm = Machine {
         m,
@@ -835,6 +856,9 @@ pub fn run(m: &Module, platform: Platform, max_steps: u64) -> Outcome {
         globals: Vec::new(),
         global_at: Vec::new(),
         stack: Vec::new(),
+        owner: Vec::new(),
+        vars: Vec::new(),
+        writes: 0,
         dev: Devices::new(platform),
     };
     for f in &m.fns {
@@ -884,6 +908,16 @@ impl Machine<'_> {
         // Basura visible: leer memoria sin inicializar tiene que notarse en los tests.
         self.stack.resize(base + size, 0xDEAD_BEEF);
         let func = &self.m.fns[f];
+        let first = self.vars.len();
+        for (i, s) in func.slots.iter().enumerate() {
+            self.owner
+                .resize(self.owner.len() + s.words as usize, (first + i, 0));
+            self.vars.push(Var {
+                life: s.life,
+                written: 0,
+                frame: first..first + func.slots.len(),
+            });
+        }
         let mut regs = vec![0; func.regs.len()];
         for (p, v) in func.params.iter().zip(args) {
             regs[*p as usize] = *v;
@@ -913,13 +947,29 @@ impl Machine<'_> {
         let cell = if addr % 4 != 0 {
             None
         } else if addr >= STACK {
-            self.stack.get_mut(word - STACK as usize / 4)
+            let at = word - STACK as usize / 4;
+            let kept = write || self.kept(at);
+            if let (true, Some((var, time))) = (write, self.owner.get_mut(at)) {
+                self.writes += 1;
+                *time = self.writes;
+                self.vars[*var].written = self.writes;
+            }
+            self.stack.get_mut(at).filter(|_| kept)
         } else if addr >= GLOBALS && !write {
             self.globals.get_mut(word - GLOBALS as usize / 4)
         } else {
             None
         };
         cell.ok_or_else(|| Trap::at(TrapKind::MemoryFault, addr))
+    }
+
+    /// ¿Conservaría la palabra `at` su valor si las variables compartieran sitio?
+    fn kept(&self, at: usize) -> bool {
+        self.owner.get(at).is_none_or(|(var, time)| {
+            let own = &self.vars[*var];
+            let mut others = self.vars[own.frame.clone()].iter();
+            !others.any(|v| v.written > *time && !coincide(v.life, own.life))
+        })
     }
 
     fn exec(&mut self, max_steps: u64, steps: &mut u64) -> Result<u32, Trap> {
@@ -953,6 +1003,9 @@ impl Machine<'_> {
                     Term::Ret(v) => {
                         let v = v.as_ref().map_or(0, |v| val(&fr, v));
                         self.stack.truncate(fr.base);
+                        self.owner.truncate(fr.base);
+                        self.vars
+                            .truncate(self.vars.len() - m.fns[fr.f].slots.len());
                         let Some(caller) = calls.pop() else {
                             return Ok(v);
                         };

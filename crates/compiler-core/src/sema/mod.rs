@@ -6,6 +6,7 @@ mod consteval;
 mod finish;
 mod patterns;
 
+pub(crate) use borrow::is_literal;
 pub use borrow::{BorrowReport, Event, EventKind, FnReport, VarReport};
 pub use consteval::{fold_binary, fold_unary};
 
