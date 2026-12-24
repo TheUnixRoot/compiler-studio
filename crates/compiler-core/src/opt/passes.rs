@@ -763,6 +763,11 @@ pub fn use_ranges(f: &mut Func) -> u32 {
                 Inst::Bounds { idx, len } => {
                     let r = s.get(*idx);
                     keep = !(r.lo >= 0 && r.hi < *len as i64);
+                    if idx.reg().is_some() && (r.hi < 0 || r.lo >= *len as i64) {
+                        // Falla siempre: con un índice constante, el plegado corta aquí el bloque.
+                        *idx = Operand::Imm(r.lo as i32 as u32);
+                        n += 1;
+                    }
                 }
                 Inst::NonZero { src } => keep = s.get(*src).contains(0),
                 Inst::Bin { op, a, b, .. } => {
