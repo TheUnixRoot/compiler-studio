@@ -193,10 +193,8 @@ fn rodata(m: &Module, asm: &mut Asm, traps: &BTreeSet<&'static str>, stats: &mut
     }
     for g in globals {
         let global = &m.globals[g];
-        asm.comment(&format!(
-            "const_{g}:                      # {}",
-            global.name
-        ));
+        let title = format!("const_{g}:                      # {}", global.name);
+        asm.data(global.line, &title);
         stats.rodata_bytes += 4 * global.words.len() as u32;
         for chunk in global.words.chunks(8) {
             let words: Vec<String> = chunk
@@ -206,7 +204,7 @@ fn rodata(m: &Module, asm: &mut Asm, traps: &BTreeSet<&'static str>, stats: &mut
                     Word::Str(id) => format!("str_{id}"),
                 })
                 .collect();
-            asm.comment(&format!("    .word   {}", words.join(", ")));
+            asm.data(global.line, &format!("    .word   {}", words.join(", ")));
         }
     }
     for s in strs {

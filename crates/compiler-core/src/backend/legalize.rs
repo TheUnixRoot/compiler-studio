@@ -134,6 +134,7 @@ pub fn legalize(
     let mut tables: Vec<(GlobalId, u32)> = l.globals.iter().map(|(g, a)| (*g, *a)).collect();
     tables.sort_unstable();
     for (g, at) in tables {
+        l.line = m.globals[g].line;
         for (i, w) in m.globals[g].words.iter().enumerate() {
             match w {
                 Word::Int(v) => l.emit(Inst::Store {
@@ -146,6 +147,7 @@ pub fn legalize(
             }
         }
     }
+    l.line = src.line;
     for (b, state) in states.into_iter().enumerate() {
         l.cur = b;
         let Some(state) = state else {

@@ -501,6 +501,8 @@ pub enum Word {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Global {
     pub name: Arc<str>,
+    /// Línea del `const`.
+    pub line: u32,
     pub words: Vec<Word>,
 }
 
@@ -625,7 +627,10 @@ pub fn dump(m: &Module) -> (String, Vec<u32>) {
             })
             .collect();
         let more = if g.words.len() > 32 { ", …" } else { "" };
-        put(format!("@{} = [{}{more}]", g.name, words.join(", ")), 0);
+        put(
+            format!("@{} = [{}{more}]", g.name, words.join(", ")),
+            g.line,
+        );
     }
     for (i, s) in m.strs.iter().enumerate() {
         put(format!("str#{i} = {s:?}"), 0);

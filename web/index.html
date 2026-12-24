@@ -1,1 +1,61 @@
 <!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>compiler-studio</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="css/app.css">
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<header>
+  <h1><img src="favicon.svg" alt="" width="22" height="22"><span>compiler-studio</span></h1>
+  <label>Ejemplo<select id="example"></select></label>
+  <label>Destino<select id="target">
+    <option value="rv32im">RV32IM (rv32-studio)</option>
+    <option value="mini-mips">Mini-MIPS32 (fpga-studio)</option>
+    <option value="mini-arm">Mini-ARM32 (fpga-studio)</option>
+  </select></label>
+  <label>Optimización<select id="opt">
+    <option value="0">-O0</option><option value="1">-O1</option><option value="2" selected>-O2</option>
+  </select></label>
+  <button id="compile" class="btn" title="Ctrl+Enter">Compilar</button>
+  <button id="run" class="btn primary" title="F5">Compilar y Ejecutar</button>
+  <button id="copy" class="btn" disabled>Copiar salida lista para simulador</button>
+  <div id="badges" role="status" aria-live="polite"></div>
+</header>
+<main id="split">
+  <section class="pane" aria-label="Código fuente">
+    <div class="bar"><strong>main.rs</strong><span class="muted">Mini-Rust · <kbd>Ctrl+/</kbd> comenta o descomenta la línea</span></div>
+    <div id="editor">
+      <div id="gutter" aria-hidden="true"></div>
+      <div id="code">
+        <div id="rows" aria-hidden="true"></div>
+        <div id="marks" aria-hidden="true"></div>
+        <textarea id="source" aria-label="Código Mini-Rust" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" wrap="off"></textarea>
+      </div>
+    </div>
+    <details id="problems" open>
+      <summary><span id="problems-title">Diagnósticos</span></summary>
+      <div id="problems-list"></div>
+    </details>
+  </section>
+  <div id="divider" role="separator" aria-orientation="vertical" aria-label="Ancho de los paneles" tabindex="0"></div>
+  <section class="pane" aria-label="Resultados">
+    <div class="tabs" role="tablist">
+      <button role="tab" id="tab-asm" aria-controls="view-asm">Ensamblador (Godbolt)</button>
+      <button role="tab" id="tab-ir" aria-controls="view-ir">IR &amp; Optimizaciones</button>
+      <button role="tab" id="tab-ast" aria-controls="view-ast">AST &amp; Borrow Checker</button>
+      <button role="tab" id="tab-run" aria-controls="view-run">Ejecución &amp; Verificación</button>
+    </div>
+    <div id="view-asm" class="view" role="tabpanel" aria-labelledby="tab-asm"></div>
+    <div id="view-ir" class="view" role="tabpanel" aria-labelledby="tab-ir" hidden></div>
+    <div id="view-ast" class="view" role="tabpanel" aria-labelledby="tab-ast" hidden></div>
+    <div id="view-run" class="view" role="tabpanel" aria-labelledby="tab-run" hidden></div>
+  </section>
+</main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

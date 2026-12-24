@@ -11,7 +11,7 @@ const LEDS: u32 = 0x4003_0000;
 const SIETE_SEG: u32 = 0x4003_0008;
 
 const UNO: i32 = 4096;
-const MAX_ITER: i32 = 24;
+const MAX_ITER: i32 = 32;
 
 struct Complejo {
     re: i32,
@@ -35,20 +35,23 @@ fn iteraciones(z: &mut Complejo, c: &Complejo) -> i32 {
     MAX_ITER
 }
 
+// Un color por número de iteraciones; se repiten cada 8.
+const PALETA: [u32; 8] = [
+    0x0B1D51, 0x1F4E9E, 0x2FA4C9, 0x7FE0C3, 0xF6E27A, 0xF59E4C, 0xE4572E, 0x9B2D6F,
+];
+
 fn color(n: i32) -> u32 {
     if n == MAX_ITER {
-        return 0x0D1117;
+        0x0D1117
+    } else {
+        PALETA[n & 7]
     }
-    let r = (n * 21) & 0xFF;
-    let g = (n * n) & 0xFF;
-    let b = (255 - n * 7) & 0xFF;
-    (r << 16 | g << 8 | b) as u32
 }
 
 fn fotograma(c: &Complejo) {
     for y in 0..64 {
         for x in 0..64 {
-            let mut z = Complejo { re: (x - 32) * 200, im: (y - 32) * 200 };
+            let mut z = Complejo { re: (x - 32) * 190, im: (y - 32) * 150 };
             let n = iteraciones(&mut z, c);
             mmio_write(PANTALLA + ((y * 64 + x) * 4) as u32, color(n));
         }
@@ -59,7 +62,7 @@ fn main() -> i32 {
     mmio_write(FB_CLEAR, 0);
     let mut leds = 0u32;
     for f in 0..4 {
-        let c = Complejo { re: -3000 + f * 130, im: 700 - f * 40 };
+        let c = Complejo { re: -3577 + f * 100, im: 339 + f * 100 };
         fotograma(&c);
         mmio_write(FB_COMMIT, 1);
         leds = leds << 4 | 0xF;

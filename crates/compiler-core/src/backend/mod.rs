@@ -160,8 +160,13 @@ pub(crate) struct Asm {
 
 impl Asm {
     pub fn comment(&mut self, text: &str) {
+        self.data(0, text);
+    }
+    /// Línea sin código máquina, con su procedencia.
+    pub fn data(&mut self, src: u32, text: &str) {
         self.lines.push(AsmLine {
             text: text.to_owned(),
+            src,
             ..Default::default()
         });
     }

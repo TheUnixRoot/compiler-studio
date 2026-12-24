@@ -60,6 +60,7 @@ impl ModuleCx<'_> {
         let id = self.globals.len();
         self.globals.push(Global {
             name: def.name.clone(),
+            line: def.span.line,
             words,
         });
         self.global_ids.insert(c, id);
