@@ -375,3 +375,109 @@ impl TPat {
         }
     }
 }
+
+impl TProgram {
+    /// Posición de la llamada al intrínseco `what` de una línea, o el principio de esa línea.
+    pub fn intrinsic_on_line(&self, what: Intrinsic, line: u32) -> Span {
+        self.find_on_line(
+            line,
+            |e| matches!(&e.kind, TExprKind::Intrinsic(i, _) if *i == what),
+        )
+    }
+    /// Posición de la llamada a `callee` de una línea.
+    pub fn call_on_line(&self, callee: FnId, line: u32) -> Span {
+        self.find_on_line(
+            line,
+            |e| matches!(&e.kind, TExprKind::Call(f, _) if *f == callee),
+        )
+    }
+
+    fn find_on_line(&self, line: u32, wanted: impl Fn(&TExpr) -> bool) -> Span {
+        let mut found = None;
+        for f in &self.fns {
+            f.body.visit(&mut |e| {
+                if found.is_none() && e.span.line == line && wanted(e) {
+                    found = Some(e.span);
+                }
+            });
+        }
+        found.unwrap_or(self.fns[self.main].span)
+    }
+}
+
+impl TBlock {
+    /// Recorre todas las expresiones, de fuera adentro.
+    pub fn visit(&self, f: &mut dyn FnMut(&TExpr)) {
+        for s in &self.stmts {
+            let (TStmt::Let(_, e) | TStmt::Expr(e)) = s;
+            e.visit(f);
+        }
+        if let Some(e) = &self.tail {
+            e.visit(f);
+        }
+    }
+}
+
+impl Place {
+    fn visit(&self, f: &mut dyn FnMut(&TExpr)) {
+        if let Root::Temp(_, e) = &self.root {
+            e.visit(f);
+        }
+        for p in &self.proj {
+            if let ProjKind::Index(e, _) = &p.kind {
+                e.visit(f);
+            }
+        }
+    }
+}
+
+impl TExpr {
+    pub fn visit(&self, f: &mut dyn FnMut(&TExpr)) {
+        f(self);
+        match &self.kind {
+            TExprKind::Int(_) | TExprKind::Str(_) | TExprKind::Unit | TExprKind::Continue => {}
+            TExprKind::Read(p) | TExprKind::Len(p, _) | TExprKind::Ref(_, p) => p.visit(f),
+            TExprKind::Unary(_, a) | TExprKind::Cast(a) | TExprKind::Repeat(a, _) => a.visit(f),
+            TExprKind::Binary(_, a, b) | TExprKind::And(a, b) | TExprKind::Or(a, b) => {
+                a.visit(f);
+                b.visit(f);
+            }
+            TExprKind::Assign(p, v) | TExprKind::AssignOp(_, p, v) => {
+                p.visit(f);
+                v.visit(f);
+            }
+            TExprKind::Call(_, v) | TExprKind::Intrinsic(_, v) | TExprKind::Array(v) => {
+                v.iter().for_each(|e| e.visit(f));
+            }
+            TExprKind::Struct(_, v) => v.iter().for_each(|(_, e)| e.visit(f)),
+            TExprKind::Enum(_, _, v) | TExprKind::Break(v) | TExprKind::Return(v) => {
+                v.iter().for_each(|e| e.visit(f));
+            }
+            TExprKind::If(c, t, e) => {
+                c.visit(f);
+                t.visit(f);
+                e.iter().for_each(|e| e.visit(f));
+            }
+            TExprKind::While(c, b) => {
+                c.visit(f);
+                b.visit(f);
+            }
+            TExprKind::Loop(b) | TExprKind::Block(b) => b.visit(f),
+            TExprKind::For { lo, hi, body, .. } => {
+                lo.visit(f);
+                hi.visit(f);
+                body.visit(f);
+            }
+            TExprKind::Match(s, arms) => {
+                match s {
+                    Scrutinee::Value(e) => e.visit(f),
+                    Scrutinee::Place(p) => p.visit(f),
+                }
+                for a in arms {
+                    a.guard.iter().for_each(|g| g.visit(f));
+                    a.body.visit(f);
+                }
+            }
+        }
+    }
+}

@@ -134,6 +134,25 @@ pub fn optimize(m: &mut Module, cfg: Config) -> OptStats {
     s
 }
 
+/// Limpieza de una función ya legalizada: no introduce operaciones nuevas.
+pub(crate) fn tidy(f: &mut crate::ir::Func) {
+    for _ in 0..MAX_ROUNDS {
+        let n = passes::propagate(f)
+            + passes::fold_legal(f)
+            + passes::cse(f)
+            + passes::dead_code(f)
+            + passes::simplify_cfg(f);
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// Quita los bloques vacíos y ordena los demás.
+pub(crate) fn reorder(f: &mut crate::ir::Func) {
+    passes::simplify_cfg(f);
+}
+
 fn each_indexed(m: &mut Module, f: fn(&mut crate::ir::Func, usize) -> u32) -> u32 {
     m.fns.iter_mut().enumerate().map(|(i, x)| f(x, i)).sum()
 }

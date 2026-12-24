@@ -3,18 +3,23 @@
 //! La biblioteca es determinista y no hace E/S. Ninguna entrada debe provocar un `panic`.
 
 pub mod ast;
+pub mod backend;
 pub mod devices;
 pub mod diag;
 pub mod eval;
+pub mod examples;
 pub mod ir;
 pub mod lexer;
 pub mod lower;
 pub mod opt;
 pub mod parser;
+pub mod regalloc;
 pub mod sema;
 pub mod span;
 pub mod tast;
+pub mod vm;
 
+use backend::{CompiledOutput, TargetArch};
 use diag::{Diagnostic, Diagnostics};
 
 /// Tamaño máximo del fuente, en bytes.
@@ -70,6 +75,62 @@ fn check_here(source: &str) -> Checked {
         borrow: out.1.unwrap_or_default(),
         diagnostics: diags.into_vec(),
     }
+}
+
+/// Resultado de todas las fases.
+pub struct Compilation {
+    pub target: TargetArch,
+    pub level: u8,
+    pub program: Option<tast::TProgram>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub borrow: sema::BorrowReport,
+    /// IR recién generada y tras optimizar.
+    pub ir_before: Option<ir::Module>,
+    pub ir_after: Option<ir::Module>,
+    pub opt: opt::OptStats,
+    pub output: Option<CompiledOutput>,
+}
+
+/// Compila `source` para `target` con nivel de optimización 0, 1 o 2.
+pub fn compile(source: &str, target: TargetArch, level: u8) -> Compilation {
+    let level = level.min(2);
+    let empty = |diagnostics| Compilation {
+        target,
+        level,
+        program: None,
+        diagnostics,
+        borrow: sema::BorrowReport::default(),
+        ir_before: None,
+        ir_after: None,
+        opt: opt::OptStats::default(),
+        output: None,
+    };
+    let done = on_big_stack(|| {
+        let c = check_here(source);
+        let mut out = empty(c.diagnostics);
+        out.borrow = c.borrow;
+        if let Some(p) = c.program {
+            let before = lower::lower(&p);
+            let mut after = before.clone();
+            let no_calls = target.is_soft();
+            out.opt = opt::optimize(&mut after, opt::Config { level, no_calls });
+            match backend::generate(&after, &p, target, level) {
+                Ok(o) => {
+                    out.diagnostics.extend(o.diagnostics.iter().cloned());
+                    out.output = Some(o);
+                }
+                Err(e) => {
+                    out.diagnostics.extend(e);
+                    out.diagnostics.sort_by_key(|d| !d.is_error());
+                }
+            }
+            out.ir_before = Some(before);
+            out.ir_after = Some(after);
+            out.program = Some(p);
+        }
+        out
+    });
+    done.unwrap_or_else(|| empty(vec![internal_error()]))
 }
 
 /// Ejecuta `f` en un hilo con pila suficiente. `None` si el hilo no se pudo crear o falló.

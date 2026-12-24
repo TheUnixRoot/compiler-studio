@@ -9,8 +9,8 @@
 | H0 Workspace | hecho |
 | H1 Frontend + oráculo | hecho |
 | H2 IR + optimizador | hecho |
-| H3 Backends + VMs + invariante de oro | en curso |
-| H4 Servidor + API + CLI | pendiente |
+| H3 Backends + VMs + invariante de oro | hecho |
+| H4 Servidor + API + CLI | en curso |
 | H5 Web | pendiente |
 | H6 Empaquetado y CI | pendiente |
 | H7 Revisión adversarial + README | pendiente |
@@ -33,4 +33,11 @@
   los tenga: la especificación restringe el repertorio.
 - **Valor de retorno de `main`**: `a0` / `$v0` / `r0` al terminar.
 - **Fuzz diferencial**: `tests/common` genera programas aleatorios reproducibles;
-  `FUZZ=n SEED=s cargo test -p compiler-core --test ir` amplía la campaña.
+  `FUZZ=n SEED=s cargo test -p compiler-core --test ir` (o `--test golden`) amplía la campaña.
+- **Emuladores**: el de RV32 ensambla el *texto* emitido; los de los soft-cores decodifican las
+  *palabras* y rechazan toda instrucción fuera del repertorio. Un ciclo por instrucción.
+- **Validación cruzada de H3** (hecha a mano, no está en CI): 507 programas ejecutados en los binarios
+  reales de `rv32-studio` y `fpga-studio` (consola, palabras de `imem`, registros finales y LED),
+  sin discrepancias.
+- **Constantes en los soft-cores**: `backend/constants.rs` busca la secuencia más corta de sumas y
+  duplicaciones; las que se repiten o están en bucles se llevan a la entrada.

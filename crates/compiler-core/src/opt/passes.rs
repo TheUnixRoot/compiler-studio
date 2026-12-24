@@ -250,6 +250,8 @@ fn coalesce(f: &mut Func) -> u32 {
 
 // --- Plegado de constantes y álgebra -----------------------------------------
 
+type Simplify = fn(Op, Operand, Operand) -> Option<Simpler>;
+
 /// Nueva forma de una operación.
 enum Simpler {
     Value(Operand),
@@ -346,6 +348,19 @@ fn comparison(
 }
 
 pub fn fold(f: &mut Func) -> u32 {
+    fold_with(f, simplify)
+}
+
+/// Igual que `fold`, pero solo con operaciones de los soft-cores.
+pub fn fold_legal(f: &mut Func) -> u32 {
+    fold_with(f, |op, a, b| match simplify(op, a, b) {
+        Some(Simpler::Op(Op::Add | Op::Sub | Op::And | Op::Or | Op::Set(Cond::Lt), ..))
+        | Some(Simpler::Value(_)) => simplify(op, a, b),
+        _ => None,
+    })
+}
+
+fn fold_with(f: &mut Func, simplify: Simplify) -> u32 {
     let mut n = 0;
     let defs = def_counts(f);
     let mut sets = HashMap::new();
@@ -609,7 +624,10 @@ pub fn cse(f: &mut Func) -> u32 {
         for x in &mut f.blocks[b].insts {
             let key = match &x.inst {
                 Inst::Bin { op, a, b, .. } => Some(Key::Bin(*op, *a, *b)),
-                Inst::Lea { addr, .. } => Some(Key::Lea(*addr)),
+                // Volver a sumar a `sp` cuesta menos que conservar el puntero.
+                Inst::Lea { addr, .. } if !matches!(addr.base, Base::Slot(_)) => {
+                    Some(Key::Lea(*addr))
+                }
                 Inst::Str { id, .. } => Some(Key::Str(*id)),
                 Inst::Load { addr, .. } => Some(Key::Mem(*addr)),
                 _ => None,
