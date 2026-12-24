@@ -13,6 +13,9 @@ pub type ConstId = usize;
 
 /// Tamaño máximo de un tipo, en palabras de 32 bits.
 pub const MAX_TYPE_WORDS: u64 = 16 * 1024;
+/// Valores que puede contener un tipo, contando cada struct y cada array. Los vacíos no ocupan
+/// palabras, pero el compilador y el intérprete sí gastan memoria en ellos.
+pub const MAX_TYPE_CELLS: u64 = 4 * MAX_TYPE_WORDS;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ty {
@@ -49,6 +52,12 @@ impl Ty {
     pub fn is_aggregate(&self) -> bool {
         matches!(self, Ty::Array(..) | Ty::Struct(_) | Ty::Enum(_))
     }
+    fn has_error(&self) -> bool {
+        match self {
+            Ty::Array(t, _) | Ty::Ref(_, t) => t.has_error(),
+            t => *t == Ty::Error,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -57,6 +66,8 @@ pub struct StructDef {
     pub fields: Vec<(Arc<str>, Ty)>,
     pub copy: bool,
     pub words: u32,
+    /// Valores que contiene, incluido él mismo.
+    pub cells: u32,
     pub span: Span,
 }
 
@@ -101,6 +112,19 @@ impl Types {
             Ty::Enum(id) => self.enums.get(*id).map_or(0, EnumDef::words),
             _ => 1,
         }
+    }
+    /// Valores que contiene, incluido él mismo.
+    pub fn cells(&self, t: &Ty) -> u32 {
+        match t {
+            Ty::Array(e, n) => self.cells(e).saturating_mul(*n).saturating_add(1),
+            Ty::Struct(id) => self.structs.get(*id).map_or(1, |s| s.cells),
+            _ => 1,
+        }
+    }
+    /// Lo que cuesta guardar un valor fuera de la máquina: sus palabras, o más si tiene muchos
+    /// structs vacíos o anidados.
+    pub fn weight(&self, t: &Ty) -> u64 {
+        self.words(t).max(self.cells(t).div_ceil(4)) as u64
     }
     pub fn is_copy(&self, t: &Ty) -> bool {
         match t {
@@ -377,6 +401,19 @@ impl TPat {
 }
 
 impl TProgram {
+    /// ¿Tiene tipo todo lo que contiene? Un `Ty::Error` sin diagnóstico daría código incorrecto.
+    pub fn is_typed(&self) -> bool {
+        let fields = self.types.structs.iter().flat_map(|s| &s.fields);
+        let locals = self.fns.iter().flat_map(|f| &f.locals);
+        let mut ok = self.consts.iter().all(|c| !c.ty.has_error())
+            && fields.map(|(_, t)| t).all(|t| !t.has_error())
+            && locals.map(|l| &l.ty).all(|t| !t.has_error());
+        for f in &self.fns {
+            ok &= !f.ret.has_error();
+            f.body.visit(&mut |e| ok &= !e.ty.has_error());
+        }
+        ok
+    }
     /// Posición de la llamada al intrínseco `what` de una línea, o el principio de esa línea.
     pub fn intrinsic_on_line(&self, what: Intrinsic, line: u32) -> Span {
         self.find_on_line(

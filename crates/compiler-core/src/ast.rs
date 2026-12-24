@@ -207,8 +207,8 @@ pub enum PatKind {
     Wild,
     /// Nombre que captura el valor; en `sema` puede resultar ser una constante.
     Name(Arc<str>),
-    /// Extremos incluidos.
-    Int(i64, i64),
+    /// Extremos incluidos, cada uno con su sufijo.
+    Int(i64, i64, [Option<IntSuffix>; 2]),
     Bool(bool),
     Variant(Ident, Ident, Option<Box<Pat>>),
 }

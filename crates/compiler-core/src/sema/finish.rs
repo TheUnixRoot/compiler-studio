@@ -16,6 +16,11 @@ impl FnCx<'_, '_> {
         }
         f.locals = locals;
         self.block_types(&mut f.body);
+        self.check_matches();
+        // Con errores, parte del cuerpo se descarta y no se sabe qué variables se usan.
+        if self.failed() {
+            return;
+        }
         for (l, used) in f.locals.iter().zip(&self.used) {
             if !used && !l.name.starts_with('_') {
                 let what = if l.param {
@@ -39,11 +44,16 @@ impl FnCx<'_, '_> {
     /// Termina una expresión constante. `false` si hubo errores.
     pub(super) fn finish_const(&mut self, e: &mut TExpr) -> bool {
         self.expr_types(e);
-        !self.s.diags.has_errors()
+        !self.failed()
+    }
+
+    /// Tipo definitivo.
+    pub(super) fn settled(&self, t: &Ty) -> Ty {
+        default_ints(self.deep(t))
     }
 
     fn settle(&self, t: &mut Ty) {
-        *t = default_ints(self.deep(t));
+        *t = self.settled(t);
     }
 
     fn block_types(&mut self, b: &mut TBlock) {
@@ -152,6 +162,9 @@ impl FnCx<'_, '_> {
                         .hint("usa `i32`, o `0 - x` si quieres aritmética módulo 2^32"),
                     );
                     return None;
+                }
+                if *op == TUnOp::Neg && v == Some(i32::MIN as u32) {
+                    self.warn_overflow(span);
                 }
                 Some(fold_unary(*op, v?))
             }
@@ -277,12 +290,19 @@ impl FnCx<'_, '_> {
         }
         let x = x?;
         if overflows(op, signed, x, y) {
+            self.warn_overflow(span);
+        }
+        fold_binary(op, signed, x, y)
+    }
+
+    /// En una constante desbordarse es un error, que se da al evaluarla.
+    fn warn_overflow(&mut self, span: Span) {
+        if !self.in_const {
             self.s.diags.push(
                 Diagnostic::warning("arithmetic_overflow", span, "la operación se desborda")
                     .label("el resultado se toma módulo 2^32"),
             );
         }
-        fold_binary(op, signed, x, y)
     }
 }
 

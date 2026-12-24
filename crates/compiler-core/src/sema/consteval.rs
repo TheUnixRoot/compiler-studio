@@ -76,6 +76,11 @@ impl Sema<'_> {
             TExprKind::Len(_, n) => Ok(ConstVal::Int(*n)),
             TExprKind::Unary(op, a) => {
                 let v = self.const_int(a)?;
+                // El literal de `-2147483648` se guarda sin signo: ese sí cabe.
+                let literal = matches!(a.kind, TExprKind::Int(_));
+                if *op == TUnOp::Neg && v == i32::MIN as u32 && !literal {
+                    return self.not_computable(e, "la operación se desborda");
+                }
                 Ok(ConstVal::Int(fold_unary(*op, v)))
             }
             TExprKind::Binary(op, a, b) => {
@@ -88,11 +93,7 @@ impl Sema<'_> {
                     } else {
                         "la operación se desborda"
                     };
-                    self.diags.push(
-                        Diagnostic::error("E0080", e.span, "no se puede evaluar la constante")
-                            .label(what),
-                    );
-                    return Err(());
+                    return self.not_computable(e, what);
                 }
                 r.map(ConstVal::Int).ok_or(())
             }
@@ -142,6 +143,13 @@ impl Sema<'_> {
                 Err(())
             }
         }
+    }
+
+    fn not_computable(&mut self, e: &TExpr, why: &str) -> R {
+        self.diags.push(
+            Diagnostic::error("E0080", e.span, "no se puede evaluar la constante").label(why),
+        );
+        Err(())
     }
 
     fn const_int(&mut self, e: &TExpr) -> Result<u32, ()> {

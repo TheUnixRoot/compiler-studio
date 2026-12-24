@@ -48,9 +48,11 @@ pub struct Coverage<'a> {
     all: bool,
     scalar: Scalar,
     variants: Vec<(bool, Scalar)>,
+    /// Variantes sin cubrir del todo.
+    open: usize,
 }
 
-fn domain(ty: &Ty) -> (i64, i64) {
+pub(super) fn domain(ty: &Ty) -> (i64, i64) {
     match ty {
         Ty::Bool => (0, 1),
         Ty::U32 => (0, u32::MAX as i64),
@@ -75,6 +77,7 @@ impl<'a> Coverage<'a> {
             all: false,
             scalar: Scalar::default(),
             variants: vec![(false, Scalar::default()); n],
+            open: n,
         }
     }
     fn def(types: &'a Types, ty: &Ty) -> Option<&'a EnumDef> {
@@ -93,14 +96,19 @@ impl<'a> Coverage<'a> {
         match p {
             TPat::Wild | TPat::Bind(_) | TPat::BindRef(..) => self.all = true,
             TPat::Range(lo, hi) => self.scalar.ints.add(*lo, *hi),
-            TPat::Variant(v, inner) => {
-                if let Some(slot) = self.variants.get_mut(*v) {
-                    match inner.as_deref() {
-                        Some(TPat::Range(lo, hi)) => slot.1.ints.add(*lo, *hi),
-                        _ => slot.0 = true,
+            TPat::Variant(v, inner) if useful => {
+                let payload = self.payload(*v).map(domain);
+                if let Some((full, seen)) = self.variants.get_mut(*v) {
+                    if let Some(TPat::Range(lo, hi)) = inner.as_deref() {
+                        seen.ints.add(*lo, *hi);
+                        *full = payload.is_some_and(|(lo, hi)| seen.ints.contains(lo, hi));
+                    } else {
+                        *full = true;
                     }
+                    self.open -= *full as usize;
                 }
             }
+            TPat::Variant(..) => {}
         }
         useful
     }
@@ -111,22 +119,27 @@ impl<'a> Coverage<'a> {
             return false;
         }
         match p {
-            TPat::Wild | TPat::Bind(_) | TPat::BindRef(..) => !self.missing().is_empty(),
+            TPat::Wild | TPat::Bind(_) | TPat::BindRef(..) => self.has_gap(),
             TPat::Range(lo, hi) => !self.scalar.ints.contains(*lo, *hi),
             TPat::Variant(v, inner) => {
                 let Some((full, seen)) = self.variants.get(*v) else {
                     return true;
                 };
-                match (inner.as_deref(), self.payload(*v)) {
+                match inner.as_deref() {
                     _ if *full => false,
-                    (Some(TPat::Range(lo, hi)), _) => !seen.ints.contains(*lo, *hi),
-                    (_, Some(ty)) => {
-                        let (lo, hi) = domain(ty);
-                        seen.ints.gap(lo, hi).is_some()
-                    }
+                    Some(TPat::Range(lo, hi)) => !seen.ints.contains(*lo, *hi),
                     _ => true,
                 }
             }
+        }
+    }
+
+    /// ¿Queda algún valor sin cubrir? Se pregunta en cada comodín con guarda: tiene que ser barato.
+    fn has_gap(&self) -> bool {
+        let (lo, hi) = domain(self.ty);
+        match self.ty {
+            Ty::Enum(_) => self.open > 0,
+            _ => !self.scalar.ints.contains(lo, hi),
         }
     }
 

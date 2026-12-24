@@ -110,6 +110,9 @@ impl Diagnostics {
     pub fn has_errors(&self) -> bool {
         self.errors > 0
     }
+    pub fn errors(&self) -> usize {
+        self.errors
+    }
     /// Ya no se guardarán más errores: no merece la pena seguir analizando.
     pub fn full(&self) -> bool {
         self.errors >= MAX_ERRORS

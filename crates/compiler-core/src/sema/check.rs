@@ -1,6 +1,6 @@
 //! Comprobación de tipos de expresiones, con inferencia de literales enteros.
 
-use super::patterns::Coverage;
+use super::patterns::{domain, Coverage};
 use super::{closest, Sema};
 use crate::ast::{self, BinOp, Expr, ExprKind, PatKind, Stmt, UnOp};
 use crate::diag::Diagnostic;
@@ -15,6 +15,16 @@ struct LoopCx {
     /// Tipo de los `break` de un `loop`; `None` en `while` y `for`.
     result: Option<Ty>,
     has_break: bool,
+    /// Se está comprobando la condición de un `while`, no su cuerpo.
+    condition: bool,
+}
+
+/// `match` pendiente de saber si cubre todos los valores.
+struct MatchCheck {
+    ty: Ty,
+    span: Span,
+    /// Patrones de cada brazo y si lleva guarda.
+    arms: Vec<(Vec<(Span, TPat)>, bool)>,
 }
 
 pub(super) struct FnCx<'s, 'a> {
@@ -30,7 +40,12 @@ pub(super) struct FnCx<'s, 'a> {
     /// `Some(t)`: la variable de tipo entera equivale a `t`.
     pub ints: Vec<Option<Ty>>,
     /// Dentro de una `const`: no hay variables ni función.
-    in_const: bool,
+    pub in_const: bool,
+    /// Lo último comprobado no termina nunca: lo que siga es inalcanzable.
+    diverges: bool,
+    matches: Vec<MatchCheck>,
+    /// Errores que ya había al empezar.
+    errors: usize,
 }
 
 pub(super) fn check_fn(s: &mut Sema, id: FnId, f: &ast::FnDecl) -> TFn {
@@ -40,8 +55,8 @@ pub(super) fn check_fn(s: &mut Sema, id: FnId, f: &ast::FnDecl) -> TFn {
     cx.scopes.push(Vec::new());
     let mut params: Vec<LocalId> = Vec::new();
     for (p, ty) in f.params.iter().zip(param_tys) {
-        if let Some(prev) = params.iter().find(|&&l| cx.locals[l].name == p.name.name) {
-            let first = cx.locals[*prev].span;
+        if let Some(prev) = cx.lookup(&p.name.name) {
+            let first = cx.locals[prev].span;
             cx.s.diags.push(
                 Diagnostic::error(
                     "E0415",
@@ -108,6 +123,7 @@ fn error(span: Span) -> TExpr {
 
 impl<'s, 'a> FnCx<'s, 'a> {
     fn new(s: &'s mut Sema<'a>, ret: Ty, ret_span: Span, in_const: bool) -> Self {
+        let errors = s.diags.errors();
         FnCx {
             s,
             locals: Vec::new(),
@@ -119,7 +135,15 @@ impl<'s, 'a> FnCx<'s, 'a> {
             loops: Vec::new(),
             ints: Vec::new(),
             in_const,
+            diverges: false,
+            matches: Vec::new(),
+            errors,
         }
+    }
+
+    /// ¿Ha aparecido algún error desde que se empezó con esta función o constante?
+    pub fn failed(&self) -> bool {
+        self.s.diags.errors() > self.errors
     }
 
     // --- Variables y ámbitos -------------------------------------------------
@@ -135,6 +159,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
             span: name.span,
         });
         self.used.push(false);
+        // `_` descarta el valor: no se puede leer después.
+        if &*name.name == "_" {
+            return id;
+        }
         self.names.entry(name.name.clone()).or_default().push(id);
         if let Some(scope) = self.scopes.last_mut() {
             scope.push(name.name.clone());
@@ -224,7 +252,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let (x, y) = (self.shallow(expected), self.shallow(found));
         d = match (&x, &y) {
             (a, b) if a.is_int() && (b.is_int() || *b == Ty::Bool) => {
-                d.hint(format!("convierte de forma explícita: `… as {e}`"))
+                // Un entero sin decidir acabará siendo `i32`.
+                let to = if *a == Ty::U32 { "u32" } else { "i32" };
+                d.hint(format!("convierte de forma explícita: `… as {to}`"))
             }
             (Ty::Bool, b) if b.is_int() => d.hint("compara con cero: `… != 0`"),
             (Ty::Ref(m, inner), b) if **inner == *b => d.hint(format!(
@@ -241,9 +271,13 @@ impl<'s, 'a> FnCx<'s, 'a> {
     }
 
     /// Ajusta `e` al tipo esperado o informa del error.
-    fn coerce(&mut self, e: TExpr, want: &Ty, what: &str) -> TExpr {
+    fn coerce(&mut self, mut e: TExpr, want: &Ty, what: &str) -> TExpr {
         let (have, want) = (self.shallow(&e.ty), self.shallow(want));
-        if have == Ty::Never || have == Ty::Error || want == Ty::Error {
+        if have == Ty::Never {
+            self.coerce_dead(&mut e, &want, what);
+            return e;
+        }
+        if have == Ty::Error || want == Ty::Error {
             return e;
         }
         if let (Ty::Ref(wm, wt), Ty::Ref(true, ht)) = (&want, &have) {
@@ -256,6 +290,43 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
         self.mismatch(e.span, &want, &have, what);
         error(e.span)
+    }
+
+    /// Un bloque que nunca llega a su final sirve como cualquier tipo, pero el valor que tenga
+    /// escrito allí debe ser del tipo pedido, como en Rust.
+    fn coerce_dead(&mut self, e: &mut TExpr, want: &Ty, what: &str) {
+        if self.shallow(&e.ty) != Ty::Never {
+            return;
+        }
+        match &mut e.kind {
+            TExprKind::Block(b) => self.coerce_tail(b, want, what),
+            TExprKind::If(_, t, Some(f)) => {
+                self.coerce_tail(t, want, what);
+                self.coerce_dead(f, want, what);
+            }
+            TExprKind::Match(_, arms) => {
+                for a in arms {
+                    self.coerce_dead(&mut a.body, want, what);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn coerce_tail(&mut self, b: &mut TBlock, want: &Ty, what: &str) {
+        if let Some(t) = b.tail.take() {
+            b.tail = Some(Box::new(self.coerce(*t, want, what)));
+        }
+    }
+
+    /// Un `&mut T` vale donde se espera un `&T`, también en cada rama de un `if` o un `match`.
+    fn share(&mut self, e: TExpr, want: Option<&Ty>) -> TExpr {
+        match (want.map(|w| self.shallow(w)), self.shallow(&e.ty)) {
+            (Some(Ty::Ref(false, w)), Ty::Ref(true, h)) if self.unify(&w, &h) => {
+                self.reborrow(e, false)
+            }
+            _ => e,
+        }
     }
 
     /// Un `&mut T` guardado en una variable se vuelve a prestar en lugar de moverse.
@@ -278,6 +349,14 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     span,
                 }
             }
+            TExprKind::Block(mut b) => {
+                if let Some(t) = b.tail.take() {
+                    b.tail = Some(Box::new(self.reborrow(*t, mutable)));
+                }
+                b.ty = ty.clone();
+                let kind = TExprKind::Block(b);
+                TExpr { kind, ty, span }
+            }
             kind => TExpr { kind, ty, span },
         }
     }
@@ -291,19 +370,12 @@ impl<'s, 'a> FnCx<'s, 'a> {
 
     fn block(&mut self, b: &ast::Block, expected: Option<&Ty>) -> TBlock {
         self.scoped(|cx| {
-            let mut stmts = Vec::new();
-            let mut diverges = false;
-            for s in &b.stmts {
-                let t = cx.stmt(s);
-                if let Some(t) = t {
-                    let (TStmt::Let(_, e) | TStmt::Expr(e)) = &t;
-                    diverges |= cx.shallow(&e.ty) == Ty::Never;
-                    stmts.push(t);
-                }
-            }
+            let dead = cx.diverges;
+            let stmts = b.stmts.iter().filter_map(|s| cx.stmt(s)).collect();
             let tail = b.tail.as_ref().map(|e| Box::new(cx.expr(e, expected)));
             let ty = match &tail {
-                _ if diverges => Ty::Never,
+                Some(e) if dead => e.ty.clone(),
+                _ if cx.diverges => Ty::Never,
                 Some(e) => e.ty.clone(),
                 None => Ty::Unit,
             };
@@ -347,7 +419,6 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         .hint("¿sobra un `;` al final del bloque?"),
                     );
                 }
-                let t = if shown == Ty::Never { Ty::Error } else { t };
                 let id = self.declare(name, t, *mutable);
                 Some(TStmt::Let(id, e))
             }
@@ -365,6 +436,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         );
                         t.ty = Ty::Error;
                     }
+                    self.coerce_dead(&mut t, &Ty::Unit, "esta sentencia");
                 }
                 // `x;` sobre un valor no `Copy` lo movería: se conserva tal cual.
                 Some(TStmt::Expr(t))
@@ -376,6 +448,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
     fn finish_body(&mut self, mut body: TBlock, src: &ast::Block) -> TBlock {
         let ret = self.ret.clone();
         if self.shallow(&body.ty) == Ty::Never {
+            self.coerce_tail(&mut body, &ret, "el valor de retorno");
             return body;
         }
         if let Some(tail) = body.tail.take() {
@@ -403,6 +476,20 @@ impl<'s, 'a> FnCx<'s, 'a> {
     // --- Expresiones ---------------------------------------------------------
 
     pub(super) fn expr(&mut self, e: &Expr, expected: Option<&Ty>) -> TExpr {
+        let t = self.any_expr(e, expected);
+        self.diverges |= self.shallow(&t.ty) == Ty::Never;
+        t
+    }
+
+    /// Comprueba algo que quizá no se ejecute: si no termina, lo que siga aún es alcanzable.
+    fn maybe<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.diverges;
+        let r = f(self);
+        self.diverges = before;
+        r
+    }
+
+    fn any_expr(&mut self, e: &Expr, expected: Option<&Ty>) -> TExpr {
         let span = e.span;
         let mk = |kind, ty| TExpr { kind, ty, span };
         if self.s.diags.full() {
@@ -433,11 +520,11 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
             ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::Field(..) | ExprKind::Deref(_) => {
                 match self.place(e, false) {
-                    Some(p) => {
+                    Ok(p) => {
                         let ty = p.ty.clone();
                         mk(TExprKind::Read(p), ty)
                     }
-                    None => error(span),
+                    Err(v) => *v,
                 }
             }
             ExprKind::Variant(en, v, args) => self.variant(span, en, v, args.as_deref()),
@@ -445,7 +532,8 @@ impl<'s, 'a> FnCx<'s, 'a> {
             ExprKind::Binary(op, a, b) => self.binary(span, *op, a, b, expected),
             ExprKind::AndAnd(a, b) | ExprKind::OrOr(a, b) => {
                 let x = Box::new(self.check(a, &Ty::Bool, "un operando lógico"));
-                let y = Box::new(self.check(b, &Ty::Bool, "un operando lógico"));
+                let y = self.maybe(|cx| cx.check(b, &Ty::Bool, "un operando lógico"));
+                let y = Box::new(y);
                 if let ExprKind::AndAnd(..) = e.kind {
                     mk(TExprKind::And(x, y), Ty::Bool)
                 } else {
@@ -453,18 +541,24 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 }
             }
             ExprKind::Assign(lhs, rhs) => {
-                let Some(p) = self.target(lhs) else {
-                    self.expr(rhs, None);
-                    return error(span);
+                let p = match self.target(lhs) {
+                    Ok(p) => p,
+                    Err(v) => {
+                        self.expr(rhs, None);
+                        return *v;
+                    }
                 };
                 let want = p.ty.clone();
                 let v = self.check(rhs, &want, "la asignación");
                 mk(TExprKind::Assign(p, Box::new(v)), Ty::Unit)
             }
             ExprKind::AssignOp(op, lhs, rhs) => {
-                let Some(mut p) = self.target(lhs) else {
-                    self.expr(rhs, None);
-                    return error(span);
+                let mut p = match self.target(lhs) {
+                    Ok(p) => p,
+                    Err(v) => {
+                        self.expr(rhs, None);
+                        return *v;
+                    }
                 };
                 // `r += 1` con `r: &mut i32` es un error habitual: se explica aparte.
                 if let Ty::Ref(..) = self.shallow(&p.ty) {
@@ -494,8 +588,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
             ExprKind::Cast(a, ty) => self.cast(span, a, ty),
             ExprKind::Call(name, args) => self.call(span, name, args),
             ExprKind::Len(a) => {
-                let Some(mut p) = self.place(a, false) else {
-                    return error(span);
+                let mut p = match self.place(a, false) {
+                    Ok(p) => p,
+                    Err(v) => return *v,
                 };
                 self.auto_deref(&mut p);
                 match (self.shallow(&p.ty), &p.root) {
@@ -530,6 +625,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     return error(span);
                 };
                 let ty = self.shallow(&v.ty);
+                if matches!(ty, Ty::Error | Ty::Never) {
+                    return v;
+                }
                 if !self.storable(&ty, span) {
                     return error(span);
                 }
@@ -542,7 +640,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     );
                     return error(span);
                 }
-                if !self.fits(&ty, n, span) {
+                if !self.s.array_ok(&ty, n, v.span, span) {
                     return error(span);
                 }
                 let ty = Ty::Array(Arc::new(v.ty.clone()), n);
@@ -552,7 +650,13 @@ impl<'s, 'a> FnCx<'s, 'a> {
             ExprKind::Ref(mutable, inner) => self.reference(span, *mutable, inner, expected),
             ExprKind::If(c, t, f) => self.if_expr(span, c, t, f.as_deref(), expected),
             ExprKind::While(c, b) => {
+                self.loops.push(LoopCx {
+                    result: None,
+                    has_break: false,
+                    condition: true,
+                });
                 let c = self.check(c, &Ty::Bool, "la condición del `while`");
+                self.loops.pop();
                 let b = self.loop_body(b, None);
                 mk(TExprKind::While(Box::new(c), b.0), Ty::Unit)
             }
@@ -580,8 +684,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
             ExprKind::Break(v) => self.break_expr(span, v.as_deref()),
             ExprKind::Continue => {
-                if self.loops.is_empty() {
-                    self.outside_loop(span, "continue");
+                if !self.inside_loop(span, "continue") {
                     return error(span);
                 }
                 mk(TExprKind::Continue, Ty::Never)
@@ -610,16 +713,30 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
     }
 
-    fn outside_loop(&mut self, span: Span, kw: &str) {
-        self.s.diags.push(
-            Diagnostic::error("E0268", span, format!("`{kw}` fuera de un bucle"))
+    /// ¿Hay un bucle del que salir con `break` o `continue`?
+    fn inside_loop(&mut self, span: Span, kw: &str) -> bool {
+        let d = match self.loops.last() {
+            Some(l) if !l.condition => return true,
+            // Rust lo prohíbe: no se vería a qué bucle se refiere.
+            Some(_) => Diagnostic::error(
+                "E0590",
+                span,
+                format!("`{kw}` en la condición de un `while`"),
+            )
+            .label("aquí todavía no se está dentro del bucle")
+            .hint("usa `loop { … }` y sal de él con un `if` en el cuerpo"),
+            None => Diagnostic::error("E0268", span, format!("`{kw}` fuera de un bucle"))
                 .label("no hay ningún bucle que lo contenga"),
-        );
+        };
+        self.s.diags.push(d);
+        false
     }
 
     fn break_expr(&mut self, span: Span, v: Option<&Expr>) -> TExpr {
+        if !self.inside_loop(span, "break") {
+            return error(span);
+        }
         let Some(l) = self.loops.last_mut() else {
-            self.outside_loop(span, "break");
             return error(span);
         };
         let first = !std::mem::replace(&mut l.has_break, true);
@@ -663,27 +780,24 @@ impl<'s, 'a> FnCx<'s, 'a> {
         self.loops.push(LoopCx {
             result,
             has_break: false,
+            condition: false,
         });
-        let mut t = self.block(b, Some(&Ty::Unit));
-        self.unit_block(&mut t);
-        (t, self.loops.pop())
-    }
-
-    /// El bloque no debe producir ningún valor.
-    fn unit_block(&mut self, t: &mut TBlock) {
-        if let Some(tail) = t.tail.take() {
-            let tail = self.coerce(*tail, &Ty::Unit, "el cuerpo del bloque");
-            t.tail = Some(Box::new(tail));
-            if self.shallow(&t.ty) != Ty::Never {
-                t.ty = Ty::Unit;
-            }
+        let mut t = self.maybe(|cx| cx.block(b, Some(&Ty::Unit)));
+        // El cuerpo no debe producir ningún valor.
+        self.coerce_tail(&mut t, &Ty::Unit, "el cuerpo del bloque");
+        if self.shallow(&t.ty) != Ty::Never {
+            t.ty = Ty::Unit;
         }
+        (t, self.loops.pop())
     }
 
     // --- Lugares -------------------------------------------------------------
 
     /// Lugar que designa `e`. Si `e` es un valor, se guarda en un temporal.
-    fn place(&mut self, e: &Expr, quiet_use: bool) -> Option<Place> {
+    ///
+    /// `Err` si no hay lugar: lleva la expresión que ocupa su puesto, que tiene un error o nunca
+    /// termina, como en `(return 1).x`.
+    fn place(&mut self, e: &Expr, quiet_use: bool) -> Result<Place, Box<TExpr>> {
         match &e.kind {
             ExprKind::Path(name) => self.path(name, e.span, quiet_use),
             ExprKind::Deref(inner) => {
@@ -696,9 +810,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         });
                         p.ty = (*t).clone();
                         p.span = e.span;
-                        Some(p)
+                        Ok(p)
                     }
-                    Ty::Error => None,
+                    Ty::Error => Err(Box::new(error(e.span))),
                     t => {
                         let shown = self.show(&t);
                         self.s.diags.push(
@@ -709,7 +823,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                             )
                             .label("no es una referencia"),
                         );
-                        None
+                        Err(Box::new(error(e.span)))
                     }
                 }
             }
@@ -718,7 +832,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 self.auto_deref(&mut p);
                 let ty = self.shallow(&p.ty);
                 if ty == Ty::Error {
-                    return None;
+                    return Err(Box::new(error(e.span)));
                 }
                 let Ty::Struct(id) = ty else {
                     let shown = self.show(&ty);
@@ -730,7 +844,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         )
                         .label("solo los `struct` tienen campos"),
                     );
-                    return None;
+                    return Err(Box::new(error(e.span)));
                 };
                 let def = &self.s.types.structs[id];
                 let Some(i) = def.fields.iter().position(|(n, _)| *n == field.name) else {
@@ -748,7 +862,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     .label("campo desconocido")
                     .hint(hint);
                     self.s.diags.push(d);
-                    return None;
+                    return Err(Box::new(error(e.span)));
                 };
                 let ty = def.fields[i].1.clone();
                 p.proj.push(Proj {
@@ -757,13 +871,14 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 });
                 p.ty = ty;
                 p.span = e.span;
-                Some(p)
+                Ok(p)
             }
             ExprKind::Index(inner, idx) => {
-                let mut p = self.place(inner, false)?;
-                self.auto_deref(&mut p);
+                let p = self.place(inner, false);
                 let i = self.expr(idx, None);
                 let i = self.scalar(i);
+                let mut p = p?;
+                self.auto_deref(&mut p);
                 let ity = self.shallow(&i.ty);
                 if !ity.is_int() && !matches!(ity, Ty::Error | Ty::Never) {
                     let shown = self.show(&ity);
@@ -771,7 +886,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         Diagnostic::error("E0277", idx.span, "índice de tipo no válido")
                             .label(format!("se esperaba `i32` o `u32` y se encontró `{shown}`")),
                     );
-                    return None;
+                    return Err(Box::new(error(e.span)));
                 }
                 match self.shallow(&p.ty) {
                     Ty::Array(t, n) => {
@@ -781,9 +896,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         });
                         p.ty = (*t).clone();
                         p.span = e.span;
-                        Some(p)
+                        Ok(p)
                     }
-                    Ty::Error => None,
+                    Ty::Error => Err(Box::new(error(e.span))),
                     t => {
                         let shown = self.show(&t);
                         self.s.diags.push(
@@ -794,7 +909,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                             )
                             .label("no es un array"),
                         );
-                        None
+                        Err(Box::new(error(e.span)))
                     }
                 }
             }
@@ -802,10 +917,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 let v = self.expr(e, None);
                 let ty = self.shallow(&v.ty);
                 if matches!(ty, Ty::Error | Ty::Never) {
-                    return None;
+                    return Err(Box::new(v));
                 }
                 let l = self.hidden(v.ty.clone(), e.span);
-                Some(Place {
+                Ok(Place {
                     ty: v.ty.clone(),
                     root: Root::Temp(l, Box::new(v)),
                     proj: Vec::new(),
@@ -815,24 +930,40 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
     }
 
-    fn path(&mut self, name: &Arc<str>, span: Span, quiet_use: bool) -> Option<Place> {
+    fn path(&mut self, name: &Arc<str>, span: Span, quiet_use: bool) -> Result<Place, Box<TExpr>> {
         if let Some(l) = self.lookup(name) {
             self.used[l] |= !quiet_use;
-            return Some(Place {
+            let ty = self.locals[l].ty.clone();
+            let p = Place {
                 root: Root::Local(l),
                 proj: Vec::new(),
-                ty: self.locals[l].ty.clone(),
+                ty: ty.clone(),
                 span,
-            });
+            };
+            // Tras `let x = return 1;` todo lo que use `x` es inalcanzable.
+            return if ty == Ty::Never {
+                let kind = TExprKind::Read(p);
+                Err(Box::new(TExpr { kind, ty, span }))
+            } else {
+                Ok(p)
+            };
         }
         if let Some(&id) = self.s.const_names.get(name) {
-            let ty = self.s.const_types[id].clone();
-            return Some(Place {
+            let ty = self.s.const_ty(id, span);
+            return Ok(Place {
                 root: Root::Const(id),
                 proj: Vec::new(),
                 ty,
                 span,
             });
+        }
+        if &**name == "_" {
+            self.s.diags.push(
+                Diagnostic::error("E0425", span, "`_` no es una expresión")
+                    .label("no guarda ningún valor")
+                    .hint("da un nombre a la variable para leerla; para descartar: `let _ = …`"),
+            );
+            return Err(Box::new(error(span)));
         }
         let mut d = Diagnostic::error("E0425", span, format!("no existe `{name}` en este ámbito"))
             .label("nombre desconocido");
@@ -848,7 +979,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
         }
         self.s.diags.push(d);
-        None
+        Err(Box::new(error(span)))
     }
 
     /// Sigue las referencias, como hace Rust en `r.campo` y `r[i]`.
@@ -863,17 +994,17 @@ impl<'s, 'a> FnCx<'s, 'a> {
     }
 
     /// Lado izquierdo de una asignación.
-    fn target(&mut self, e: &Expr) -> Option<Place> {
+    fn target(&mut self, e: &Expr) -> Result<Place, Box<TExpr>> {
         let p = self.place(e, true)?;
         let bad = match &p.root {
             Root::Temp(..) => "esto es un valor temporal, no una variable",
             Root::Const(_) => "las constantes no se pueden modificar",
-            Root::Local(_) => return Some(p),
+            Root::Local(_) => return Ok(p),
         };
         self.s.diags.push(
             Diagnostic::error("E0070", e.span, "no se puede asignar a esta expresión").label(bad),
         );
-        None
+        Err(Box::new(error(e.span)))
     }
 
     /// Lee a través de una referencia a escalar: `r + 1` con `r: &i32`.
@@ -914,7 +1045,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let v = self.scalar(v);
         let ty = self.shallow(&v.ty);
         let kind = match (op, &ty) {
-            (_, Ty::Error | Ty::Never) => return error(span),
+            (_, Ty::Error | Ty::Never) => return v,
             // Con un `u32` esperado, `-1` es un error de Rust que se detecta al terminar.
             (UnOp::Neg, Ty::I32 | Ty::U32 | Ty::IntVar(_)) => TUnOp::Neg,
             (UnOp::Not, Ty::Bool) => TUnOp::BoolNot,
@@ -1021,8 +1152,11 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let v = self.expr(a, literal.then_some(&to));
         let v = self.scalar(v);
         let from = self.shallow(&v.ty);
-        if matches!(from, Ty::Error | Ty::Never) || to == Ty::Error {
+        if to == Ty::Error {
             return error(span);
+        }
+        if matches!(from, Ty::Error | Ty::Never) {
+            return v;
         }
         let plain_enum = match &from {
             Ty::Enum(id) => !self.s.types.enums[*id].has_payload(),
@@ -1148,8 +1282,8 @@ impl<'s, 'a> FnCx<'s, 'a> {
     /// ¿Se puede guardar este tipo dentro de un array?
     fn storable(&mut self, ty: &Ty, span: Span) -> bool {
         match ty {
-            Ty::Error | Ty::Never => false,
-            Ty::Unit | Ty::Ref(..) => {
+            Ty::Error => false,
+            Ty::Ref(..) => {
                 let shown = self.show(ty);
                 self.s.diags.push(
                     Diagnostic::error("S0003", span, format!("no hay arrays de `{shown}`"))
@@ -1160,15 +1294,6 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
             _ => true,
         }
-    }
-
-    fn fits(&mut self, elem: &Ty, n: u32, span: Span) -> bool {
-        let words = self.s.types.words(elem) as u64 * n as u64;
-        if words > MAX_TYPE_WORDS {
-            self.s.too_big(span, words);
-            return false;
-        }
-        true
     }
 
     /// Expresión que se puede repetir aunque no sea `Copy`: literales y constantes.
@@ -1202,8 +1327,8 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let mut ok = true;
         for e in items {
             let v = match &want {
-                Some(w) => self.check(e, w, "un elemento del array"),
-                None => {
+                Some(w) if *w != Ty::Never => self.check(e, w, "un elemento del array"),
+                _ => {
                     let v = self.expr(e, None);
                     want = Some(v.ty.clone());
                     v
@@ -1214,11 +1339,20 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
         let elem = want.unwrap_or(Ty::Error);
         let elem_ty = self.shallow(&elem);
-        if !ok || !self.storable(&elem_ty, span) || !self.fits(&elem_ty, items.len() as u32, span) {
+        let n = out.len() as u32;
+        let ty = if elem_ty == Ty::Never {
+            Ty::Never
+        } else {
+            ok = ok
+                && self.storable(&elem_ty, span)
+                && self.s.array_ok(&elem_ty, n, items[0].span, span);
+            Ty::Array(Arc::new(elem), n)
+        };
+        if !ok {
             return error(span);
         }
         TExpr {
-            ty: Ty::Array(Arc::new(elem), out.len() as u32),
+            ty,
             kind: TExprKind::Array(out),
             span,
         }
@@ -1246,6 +1380,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
             return error(span);
         };
+        if !self.s.struct_ready(id, name.span) {
+            return error(span);
+        }
         let defs = self.s.types.structs[id].fields.clone();
         let mut seen: Vec<Option<Span>> = vec![None; defs.len()];
         let mut out = Vec::new();
@@ -1403,23 +1540,23 @@ impl<'s, 'a> FnCx<'s, 'a> {
             ExprKind::Path(_) | ExprKind::Index(..) | ExprKind::Field(..) | ExprKind::Deref(_)
         );
         let p = if is_place {
-            self.place(inner, false)
+            match self.place(inner, false) {
+                Ok(p) => p,
+                Err(v) => return *v,
+            }
         } else {
             let v = self.expr(inner, want.as_ref());
-            match self.shallow(&v.ty) {
-                Ty::Error | Ty::Never => None,
-                _ => {
-                    let l = self.hidden(v.ty.clone(), inner.span);
-                    Some(Place {
-                        ty: v.ty.clone(),
-                        root: Root::Temp(l, Box::new(v)),
-                        proj: Vec::new(),
-                        span: inner.span,
-                    })
-                }
+            if matches!(self.shallow(&v.ty), Ty::Error | Ty::Never) {
+                return v;
+            }
+            let l = self.hidden(v.ty.clone(), inner.span);
+            Place {
+                ty: v.ty.clone(),
+                root: Root::Temp(l, Box::new(v)),
+                proj: Vec::new(),
+                span: inner.span,
             }
         };
-        let Some(p) = p else { return error(span) };
         let ty = self.shallow(&p.ty);
         match ty {
             Ty::Error => return error(span),
@@ -1484,7 +1621,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
     ) -> TExpr {
         let cond = self.check(c, &Ty::Bool, "la condición del `if`");
         let expected = if f.is_some() { expected } else { None };
+        let before = std::mem::take(&mut self.diverges);
         let mut then = self.block(t, expected);
+        let first_diverges = std::mem::replace(&mut self.diverges, before);
         let Some(f) = f else {
             let ty = self.shallow(&then.ty);
             if !matches!(ty, Ty::Unit | Ty::Never | Ty::Error) {
@@ -1496,19 +1635,33 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 );
                 return error(span);
             }
-            then.ty = if ty == Ty::Never { ty } else { Ty::Unit };
+            if ty == Ty::Never {
+                self.coerce_tail(&mut then, &Ty::Unit, "un `if` sin `else`");
+            } else {
+                then.ty = Ty::Unit;
+            }
             return TExpr {
                 kind: TExprKind::If(Box::new(cond), then, None),
                 ty: Ty::Unit,
                 span,
             };
         };
+        if let Some(tail) = then.tail.take() {
+            let tail = self.share(*tail, expected);
+            if self.shallow(&then.ty) != Ty::Never {
+                then.ty = tail.ty.clone();
+            }
+            then.tail = Some(Box::new(tail));
+        }
         let first = then.ty.clone();
         let want = match self.shallow(&first) {
             Ty::Never | Ty::Error => expected.cloned(),
             t => Some(t),
         };
+        self.diverges = false;
         let other = self.expr(f, want.as_ref());
+        let mut other = self.share(other, want.as_ref());
+        self.diverges = before || first_diverges && self.diverges;
         let Some(ty) = self.join(&first, &other.ty) else {
             let at = then.tail.as_ref().map_or(t.span, |e| e.span);
             let (a, b) = (self.show(&first), self.show(&other.ty));
@@ -1523,6 +1676,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
             );
             return error(span);
         };
+        if self.shallow(&first) == Ty::Never {
+            self.coerce_tail(&mut then, &ty, "una rama del `if`");
+        }
+        self.coerce_dead(&mut other, &ty, "una rama del `if`");
         TExpr {
             kind: TExprKind::If(Box::new(cond), then, Some(Box::new(other))),
             ty,
@@ -1544,7 +1701,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let b = self.expr(hi, Some(&a.ty.clone()));
         let b = self.scalar(b);
         let (x, y) = (self.shallow(&a.ty), self.shallow(&b.ty));
-        let mut ty = x.clone();
+        let mut ty = if x == Ty::Never { y.clone() } else { x.clone() };
         for (t, e) in [(&x, lo), (&y, hi)] {
             if !t.is_int() && !matches!(t, Ty::Error | Ty::Never) {
                 let shown = self.show(t);
@@ -1555,11 +1712,8 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 ty = Ty::Error;
             }
         }
-        if ty != Ty::Error && !self.unify(&x, &y) {
+        if ty != Ty::Error && self.join(&x, &y).is_none() {
             self.mismatch(b.span, &x, &y, "el rango del `for`");
-            ty = Ty::Error;
-        }
-        if ty == Ty::Never {
             ty = Ty::Error;
         }
         let (id, block) = self.scoped(|cx| {
@@ -1596,18 +1750,11 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 ty = (**inner).clone();
             }
         }
+        if matches!(ty, Ty::Error | Ty::Never) {
+            self.loose_arms(arms, &ty, expected);
+            return scrut;
+        }
         let scrut = match (&ty, scrut.kind) {
-            (Ty::Error | Ty::Never, _) => {
-                for a in arms {
-                    self.scoped(|cx| {
-                        cx.expr(&a.body, expected);
-                    });
-                    if self.s.diags.full() {
-                        break;
-                    }
-                }
-                return error(span);
-            }
             (Ty::Enum(_), kind) => {
                 let mut p = match kind {
                     TExprKind::Read(p) => p,
@@ -1648,18 +1795,29 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     .label("solo enums, enteros y `bool`")
                     .hint("si es una referencia a un entero, usa `match *r`"),
                 );
+                self.loose_arms(arms, &Ty::Error, expected);
                 return error(span);
             }
         };
         let mut result = Ty::Never;
         let mut first_arm: Option<Span> = None;
         let mut out: Vec<TArm> = Vec::new();
+        let mut patterns = Some(Vec::new());
+        let before = self.diverges;
+        let mut diverges = true;
         for a in arms {
             let want = match self.shallow(&result) {
                 Ty::Never | Ty::Error => expected.cloned(),
                 t => Some(t),
             };
-            let arm = self.scoped(|cx| cx.arm(a, &ty, by_ref, want.as_ref()));
+            self.diverges = false;
+            let (arm, ok) = self.scoped(|cx| cx.arm(a, &ty, by_ref, want.as_ref()));
+            diverges &= self.diverges;
+            patterns = patterns.filter(|_| ok);
+            if let Some(p) = &mut patterns {
+                let spans = a.pats.iter().map(|p| p.span);
+                p.push((spans.zip(arm.pats.clone()).collect(), arm.guard.is_some()));
+            }
             match self.join(&result, &arm.body.ty) {
                 Some(t) => result = t,
                 None => {
@@ -1682,7 +1840,15 @@ impl<'s, 'a> FnCx<'s, 'a> {
             }
             out.push(arm);
         }
-        self.exhaustive(s.span, &ty, arms, &out);
+        self.diverges = before || diverges;
+        for a in &mut out {
+            self.coerce_dead(&mut a.body, &result, "un brazo del `match`");
+        }
+        // Con patrones erróneos no se sabe qué valores faltan.
+        if let Some(arms) = patterns {
+            let span = s.span;
+            self.matches.push(MatchCheck { ty, span, arms });
+        }
         TExpr {
             kind: TExprKind::Match(scrut, out),
             ty: result,
@@ -1690,22 +1856,72 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
     }
 
-    fn exhaustive(&mut self, span: Span, ty: &Ty, arms: &[ast::Arm], out: &[TArm]) {
-        let ty = match self.shallow(ty) {
-            Ty::IntVar(_) => Ty::I32,
-            t => t,
-        };
+    /// Comprueba los brazos de un `match` cuyo valor es erróneo o no llega a existir.
+    fn loose_arms(&mut self, arms: &[ast::Arm], ty: &Ty, expected: Option<&Ty>) {
+        for a in arms {
+            if self.s.diags.full() {
+                break;
+            }
+            self.maybe(|cx| {
+                cx.scoped(|cx| {
+                    for p in &a.pats {
+                        cx.bind_loose(p, ty);
+                    }
+                    if let Some(g) = &a.guard {
+                        cx.check(g, &Ty::Bool, "la guarda del `match`");
+                    }
+                    cx.expr(&a.body, expected);
+                });
+            });
+        }
+    }
+
+    /// Declara las variables de un patrón que no se puede comprobar, para no decir después que
+    /// no existen.
+    fn bind_loose(&mut self, p: &ast::Pat, ty: &Ty) {
+        match &p.kind {
+            PatKind::Name(n) if !self.s.const_names.contains_key(n) => {
+                let id = ast::Ident {
+                    name: n.clone(),
+                    span: p.span,
+                };
+                let l = self.declare(&id, ty.clone(), false);
+                self.used[l] = true;
+            }
+            PatKind::Variant(_, _, Some(q)) => self.bind_loose(q, ty),
+            _ => {}
+        }
+    }
+
+    /// Revisa los `match` de la función. Va al final porque el tipo del valor puede decidirse
+    /// después: `match n { 1 => …, _ => … } let u: u32 = n;`.
+    pub(super) fn check_matches(&mut self) {
+        for m in std::mem::take(&mut self.matches) {
+            let ty = self.settled(&m.ty);
+            let mut ok = true;
+            for (span, p) in m.arms.iter().flat_map(|a| &a.0) {
+                if let TPat::Range(lo, hi) = p {
+                    ok &= self.range_fits(*span, &ty, *lo, *hi);
+                }
+            }
+            if ok {
+                self.exhaustive(m.span, &ty, &m.arms);
+            }
+        }
+    }
+
+    fn exhaustive(&mut self, span: Span, ty: &Ty, arms: &[(Vec<(Span, TPat)>, bool)]) {
         let mut unreachable = Vec::new();
-        let mut cover = Coverage::new(&self.s.types, &ty);
-        for (a, t) in arms.iter().zip(out) {
-            for (src, p) in a.pats.iter().zip(&t.pats) {
-                let useful = if t.guard.is_some() {
+        let mut cover = Coverage::new(&self.s.types, ty);
+        for (pats, guarded) in arms {
+            for (at, p) in pats {
+                let useful = if *guarded {
                     cover.useful(p)
                 } else {
                     cover.add(p)
                 };
                 if !useful {
-                    unreachable.push(src.span);
+                    unreachable.push(*at);
                 }
             }
         }
@@ -1738,10 +1954,23 @@ impl<'s, 'a> FnCx<'s, 'a> {
         );
     }
 
-    fn arm(&mut self, a: &ast::Arm, ty: &Ty, by_ref: Option<bool>, want: Option<&Ty>) -> TArm {
+    /// El `bool` es `false` si algún patrón tiene errores.
+    fn arm(
+        &mut self,
+        a: &ast::Arm,
+        ty: &Ty,
+        by_ref: Option<bool>,
+        want: Option<&Ty>,
+    ) -> (TArm, bool) {
         let mut pats = Vec::new();
+        let mut ok = true;
         for p in &a.pats {
-            pats.push(self.pattern(p, ty, by_ref, false));
+            let t = self.pattern(p, ty, by_ref, false);
+            if t.is_none() {
+                self.bind_loose(p, &Ty::Error);
+                ok = false;
+            }
+            pats.push(t.unwrap_or(TPat::Wild));
         }
         let binds = |p: &TPat| match p {
             TPat::Bind(_) | TPat::BindRef(..) => true,
@@ -1762,10 +1991,18 @@ impl<'s, 'a> FnCx<'s, 'a> {
             .as_ref()
             .map(|g| self.check(g, &Ty::Bool, "la guarda del `match`"));
         let body = self.expr(&a.body, want);
-        TArm { pats, guard, body }
+        let body = self.share(body, want);
+        (TArm { pats, guard, body }, ok)
     }
 
-    fn pattern(&mut self, p: &ast::Pat, ty: &Ty, by_ref: Option<bool>, nested: bool) -> TPat {
+    /// `None` si el patrón tiene errores.
+    fn pattern(
+        &mut self,
+        p: &ast::Pat,
+        ty: &Ty,
+        by_ref: Option<bool>,
+        nested: bool,
+    ) -> Option<TPat> {
         let ty = self.shallow(ty);
         let wrong = |cx: &mut Self, found: &str| {
             let shown = cx.show(&ty);
@@ -1773,37 +2010,54 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 Diagnostic::error("E0308", p.span, "el patrón no corresponde al valor")
                     .label(format!("se esperaba un patrón de `{shown}` y es {found}")),
             );
-            TPat::Wild
+            None
         };
-        match &p.kind {
+        Some(match &p.kind {
             PatKind::Wild => TPat::Wild,
             PatKind::Bool(b) => match ty {
                 Ty::Bool => TPat::Range(*b as i64, *b as i64),
-                _ => wrong(self, "un `bool`"),
+                _ => return wrong(self, "un `bool`"),
             },
-            PatKind::Int(lo, hi) => {
+            PatKind::Int(lo, hi, suffixes) => {
                 if !ty.is_int() {
                     return wrong(self, "un entero");
                 }
-                self.int_pattern(p.span, &ty, *lo, *hi)
+                for s in suffixes.iter().flatten() {
+                    let want = match s {
+                        IntSuffix::I32 => Ty::I32,
+                        IntSuffix::U32 => Ty::U32,
+                    };
+                    if !self.unify(&ty, &want) {
+                        let shown = self.show(&want);
+                        return wrong(self, &format!("un `{shown}`"));
+                    }
+                }
+                // Si el tipo aún no se conoce, el rango se comprueba al terminar la función.
+                if !matches!(ty, Ty::IntVar(_)) {
+                    self.range_fits(p.span, &ty, *lo, *hi).then_some(())?;
+                }
+                TPat::Range(*lo, *hi)
             }
             PatKind::Name(n) => {
                 if let Some(&id) = self.s.const_names.get(n) {
-                    let cty = self.s.const_types[id].clone();
+                    let cty = self.s.const_ty(id, p.span);
+                    if cty == Ty::Error {
+                        return None;
+                    }
                     let scalar = cty.is_int() || cty == Ty::Bool;
                     if !scalar || !self.unify(&cty, &ty) {
                         return wrong(self, &format!("la constante `{n}`"));
                     }
                     let v = match self.s.const_value(id, p.span) {
                         Some(ConstVal::Int(v)) => *v,
-                        _ => return TPat::Wild,
+                        _ => return None,
                     };
                     let v = if cty == Ty::I32 {
                         v as i32 as i64
                     } else {
                         v as i64
                     };
-                    return TPat::Range(v, v);
+                    return Some(TPat::Range(v, v));
                 }
                 let id = ast::Ident {
                     name: n.clone(),
@@ -1811,7 +2065,7 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 };
                 if let (true, Some(m)) = (nested, by_ref) {
                     let l = self.declare(&id, Ty::Ref(m, Arc::new(ty)), false);
-                    return TPat::BindRef(l, m);
+                    return Some(TPat::BindRef(l, m));
                 }
                 if let (false, Some(_), Ty::Enum(_)) = (nested, by_ref, &ty) {
                     self.s.diags.push(
@@ -1822,14 +2076,12 @@ impl<'s, 'a> FnCx<'s, 'a> {
                         )
                         .label("usa `_` y la referencia original"),
                     );
-                    return TPat::Wild;
+                    return None;
                 }
                 TPat::Bind(self.declare(&id, ty, false))
             }
             PatKind::Variant(en, v, inner) => {
-                let Some((id, i)) = self.find_variant(en, v) else {
-                    return TPat::Wild;
-                };
+                let (id, i) = self.find_variant(en, v)?;
                 if ty != Ty::Enum(id) {
                     return wrong(self, &format!("una variante de `{}`", en.name));
                 }
@@ -1837,7 +2089,8 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 match (payload, inner) {
                     (None, None) => TPat::Variant(i, None),
                     (Some(t), Some(q)) => {
-                        TPat::Variant(i, Some(Box::new(self.pattern(q, &t, by_ref, true))))
+                        let inner = self.pattern(q, &t, by_ref, true)?;
+                        TPat::Variant(i, Some(Box::new(inner)))
                     }
                     (payload, _) => {
                         let msg = if payload.is_some() {
@@ -1849,31 +2102,24 @@ impl<'s, 'a> FnCx<'s, 'a> {
                             Diagnostic::error("E0023", p.span, "patrón de variante incorrecto")
                                 .label(msg),
                         );
-                        TPat::Wild
+                        return None;
                     }
                 }
             }
-        }
+        })
     }
 
-    fn int_pattern(&mut self, span: Span, ty: &Ty, lo: i64, hi: i64) -> TPat {
-        // Un tipo aún sin decidir se queda en `i32`: su dominio hace falta ya.
-        if let Ty::IntVar(_) = ty {
-            self.unify(ty, &Ty::I32);
-        }
-        let (min, max) = match ty {
-            Ty::U32 => (0, u32::MAX as i64),
-            _ => (i32::MIN as i64, i32::MAX as i64),
-        };
-        if lo < min || hi > max {
+    fn range_fits(&mut self, span: Span, ty: &Ty, lo: i64, hi: i64) -> bool {
+        let (min, max) = domain(ty);
+        let fits = min <= lo && hi <= max;
+        if !fits {
             let shown = self.show(ty);
             self.s.diags.push(
                 Diagnostic::error("L0006", span, format!("el patrón no cabe en `{shown}`"))
                     .label("fuera de rango"),
             );
-            return TPat::Wild;
         }
-        TPat::Range(lo, hi)
+        fits
     }
 }
 

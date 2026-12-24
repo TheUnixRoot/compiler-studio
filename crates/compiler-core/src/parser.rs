@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Diagnostics};
-use crate::lexer::{Tok, Token};
+use crate::lexer::{IntSuffix, Tok, Token};
 use crate::span::Span;
 
 /// Anidamiento máximo de paréntesis, bloques y tipos.
@@ -1124,8 +1124,8 @@ impl Parser<'_> {
                 PatKind::Bool(k == "true")
             }
             Tok::Int(..) | Tok::P("-") | Tok::Char(_) => {
-                let lo = self.pattern_int()?;
-                let hi = if self.eat("..=") {
+                let (lo, from) = self.pattern_int()?;
+                let (hi, to) = if self.eat("..=") {
                     self.pattern_int()?
                 } else if self.is("..") {
                     let d = Diagnostic::error("P0004", self.span(), "rango de patrón no admitido")
@@ -1133,14 +1133,14 @@ impl Parser<'_> {
                         .hint("los rangos de `match` incluyen los dos extremos: `0..=9`");
                     return self.fail(d);
                 } else {
-                    lo
+                    (lo, from)
                 };
                 if lo > hi {
                     let d = Diagnostic::error("E0030", start.to(self.prev_span()), "rango vacío")
                         .label("el primer extremo es mayor que el segundo");
                     return self.fail(d);
                 }
-                PatKind::Int(lo, hi)
+                PatKind::Int(lo, hi, [from, to])
             }
             _ => return self.unexpected("un patrón"),
         };
@@ -1150,16 +1150,16 @@ impl Parser<'_> {
         })
     }
 
-    fn pattern_int(&mut self) -> R<i64> {
+    fn pattern_int(&mut self) -> R<(i64, Option<IntSuffix>)> {
         let neg = self.eat("-");
         match *self.tok() {
-            Tok::Int(v, _) => {
+            Tok::Int(v, suffix) => {
                 self.pos += 1;
-                Ok(if neg { -(v as i64) } else { v as i64 })
+                Ok((if neg { -(v as i64) } else { v as i64 }, suffix))
             }
             Tok::Char(c) if !neg => {
                 self.pos += 1;
-                Ok(c as i64)
+                Ok((c as i64, None))
             }
             _ => self.unexpected("un número"),
         }

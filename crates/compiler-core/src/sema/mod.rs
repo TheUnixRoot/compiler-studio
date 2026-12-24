@@ -32,12 +32,20 @@ pub(crate) struct Sig {
     pub span: Span,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ConstState {
+/// Dato de una constante, que se calcula la primera vez que hace falta.
+#[derive(Clone)]
+enum Lazy<T> {
     Pending,
     Busy,
+    Done(T),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StructState {
+    Pending,
+    /// A medias, con las constantes que estaban abiertas al empezar.
+    Busy(u32),
     Done,
-    Failed,
 }
 
 /// Contexto global: todo lo que se declara en el nivel superior.
@@ -47,11 +55,16 @@ pub(crate) struct Sema<'a> {
     pub fn_names: HashMap<Arc<str>, FnId>,
     pub const_names: HashMap<Arc<str>, ConstId>,
     pub sigs: Vec<Sig>,
-    pub const_types: Vec<Ty>,
-    pub const_values: Vec<Option<ConstVal>>,
-    const_state: Vec<ConstState>,
     const_decls: Vec<&'a ast::ConstDecl>,
+    const_types: Vec<Lazy<Ty>>,
+    /// `None` si la constante tiene errores.
+    const_values: Vec<Lazy<Option<ConstVal>>>,
+    /// Constantes que se están calculando ahora.
     const_depth: u32,
+    /// Palabras que ocupan las ya calculadas.
+    const_words: u64,
+    struct_decls: Vec<&'a ast::StructDecl>,
+    struct_state: Vec<StructState>,
     pub used_fns: Vec<bool>,
     pub diags: &'a mut Diagnostics,
 }
@@ -67,11 +80,13 @@ pub fn analyze(
         fn_names: HashMap::new(),
         const_names: HashMap::new(),
         sigs: Vec::new(),
+        const_decls: Vec::new(),
         const_types: Vec::new(),
         const_values: Vec::new(),
-        const_state: Vec::new(),
-        const_decls: Vec::new(),
         const_depth: 0,
+        const_words: 0,
+        struct_decls: Vec::new(),
+        struct_state: Vec::new(),
         used_fns: Vec::new(),
         diags,
     };
@@ -95,24 +110,33 @@ pub fn analyze(
     if s.diags.has_errors() {
         return (None, Some(report));
     }
-    let consts = s
+    let consts: Vec<ConstDef> = s
         .const_decls
         .iter()
         .zip(s.const_types)
         .zip(s.const_values)
-        .map(|((d, ty), value)| ConstDef {
-            name: d.name.name.clone(),
-            ty,
-            value: value.unwrap_or(ConstVal::Unit),
-            span: d.name.span,
+        .filter_map(|((d, ty), value)| match (ty, value) {
+            (Lazy::Done(ty), Lazy::Done(Some(value))) => Some(ConstDef {
+                name: d.name.name.clone(),
+                ty,
+                value,
+                span: d.name.span,
+            }),
+            _ => None,
         })
         .collect();
+    let complete = consts.len() == s.const_decls.len();
     let program = TProgram {
         types: s.types,
         consts,
         fns: bodies,
         main,
     };
+    // Sin errores no puede faltar nada; si falta, mejor avisar que generar código incorrecto.
+    if !complete || !program.is_typed() {
+        s.diags.push(crate::internal_error());
+        return (None, Some(report));
+    }
     (Some(program), Some(report))
 }
 
@@ -164,6 +188,19 @@ impl<'a> Sema<'a> {
                 Item::Enum(e) => &e.name,
                 Item::Const(c) => &c.name,
             };
+            // `const _` se comprueba, pero no da nombre a nada.
+            if let (Item::Const(c), "_") = (item, &*name.name) {
+                self.const_decls.push(c);
+                continue;
+            }
+            if &*name.name == "_" {
+                self.diags.push(
+                    Diagnostic::error("E0428", name.span, "`_` no sirve como nombre")
+                        .label("no se podría usar")
+                        .hint("elige otro nombre"),
+                );
+                continue;
+            }
             if Intrinsic::ALL.iter().any(|i| i.name() == &*name.name) || &*name.name == "str" {
                 self.diags.push(
                     Diagnostic::error(
@@ -204,8 +241,10 @@ impl<'a> Sema<'a> {
                         fields: Vec::new(),
                         copy: d.copy,
                         words: 0,
+                        cells: 0,
                         span: d.name.span,
                     });
+                    self.struct_decls.push(d);
                 }
                 Item::Enum(d) => {
                     self.type_names
@@ -224,18 +263,9 @@ impl<'a> Sema<'a> {
             }
         }
         let n = self.const_decls.len();
-        self.const_state = vec![ConstState::Pending; n];
-        self.const_values = vec![None; n];
-        self.const_types = self
-            .const_decls
-            .iter()
-            .map(|c| match c.ty.kind {
-                TypeKind::I32 => Ty::I32,
-                TypeKind::U32 => Ty::U32,
-                TypeKind::Bool => Ty::Bool,
-                _ => Ty::Error,
-            })
-            .collect();
+        self.const_types = vec![Lazy::Pending; n];
+        self.const_values = vec![Lazy::Pending; n];
+        self.struct_state = vec![StructState::Pending; self.struct_decls.len()];
         self.used_fns = vec![false; fns.len()];
         fns
     }
@@ -274,23 +304,8 @@ impl<'a> Sema<'a> {
             }
             self.types.enums[id].variants = variants;
         }
-        // Los structs, en orden de dependencia.
-        let decls: HashMap<usize, &ast::StructDecl> = ast
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Struct(d) => match self.type_names.get(&d.name.name) {
-                    Some(Ty::Struct(id)) if self.types.structs[*id].span == d.name.span => {
-                        Some((*id, d))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        let mut state = vec![0u8; self.types.structs.len()];
-        for id in 0..state.len() {
-            self.resolve_struct(id, &decls, &mut state, 0);
+        for id in 0..self.struct_decls.len() {
+            self.resolve_struct(id);
         }
     }
 
@@ -310,47 +325,37 @@ impl<'a> Sema<'a> {
         }
     }
 
-    fn resolve_struct(
-        &mut self,
-        id: usize,
-        decls: &HashMap<usize, &'a ast::StructDecl>,
-        state: &mut [u8],
-        depth: u32,
-    ) {
-        if state[id] != 0 {
+    /// Calcula los campos y el tamaño de un struct la primera vez que hacen falta.
+    fn resolve_struct(&mut self, id: usize) {
+        if self.struct_state[id] != StructState::Pending {
             return;
         }
-        state[id] = 1;
-        let Some(d) = decls.get(&id).copied() else {
-            return;
-        };
+        let busy = StructState::Busy(self.const_depth);
+        self.struct_state[id] = busy;
+        let d = self.struct_decls[id];
         let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
         let mut seen: HashMap<&str, Span> = HashMap::new();
-        let mut words = 0u64;
+        let (mut words, mut cells) = (0u64, 1u64);
         for (name, texpr) in &d.fields {
             if let Some(first) = seen.insert(&name.name, name.span) {
                 self.duplicate(name, Some(first));
                 continue;
             }
-            // Antes de medir este campo hay que conocer los structs que contiene.
-            if let Some(dep) = self.named_struct(texpr) {
-                if state[dep] == 1 || depth > 100 {
-                    let other = self.types.structs[dep].name.clone();
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0072",
-                            texpr.span,
-                            format!("el tipo `{}` tiene tamaño infinito", d.name.name),
-                        )
-                        .label(format!("`{other}` se contiene a sí mismo"))
-                        .hint(
-                            "sin memoria dinámica no hay tipos recursivos: usa índices a un array",
-                        ),
-                    );
-                    fields.push((name.name.clone(), Ty::Error));
-                    continue;
-                }
-                self.resolve_struct(dep, decls, state, depth + 1);
+            let dep = self.named_struct(texpr);
+            if let Some(dep) = dep.filter(|dep| self.struct_state[*dep] == busy) {
+                let other = self.types.structs[dep].name.clone();
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0072",
+                        texpr.span,
+                        format!("el tipo `{}` tiene tamaño infinito", d.name.name),
+                    )
+                    .label(format!("`{other}` se contiene a sí mismo"))
+                    .hint("sin memoria dinámica no hay tipos recursivos: usa índices a un array"),
+                );
+                fields.push((name.name.clone(), Ty::Error));
+                words += 1;
+                continue;
             }
             let ty = self.resolve_ty(texpr, false);
             if d.copy && !self.types.is_copy(&ty) && ty != Ty::Error {
@@ -364,15 +369,41 @@ impl<'a> Sema<'a> {
                     .hint("en Mini-Rust los arrays siempre se mueven; quita `Copy` del derive"),
                 );
             }
-            words += self.types.words(&ty) as u64;
+            // Un campo erróneo cuenta algo para que el struct no parezca vacío.
+            words += match ty {
+                Ty::Error => 1,
+                _ => self.types.words(&ty) as u64,
+            };
+            cells += self.types.cells(&ty) as u64;
             fields.push((name.name.clone(), ty));
         }
-        if words > MAX_TYPE_WORDS {
-            self.too_big(d.name.span, words);
+        self.fits(d.name.span, words, cells);
+        let def = &mut self.types.structs[id];
+        def.words = words.min(MAX_TYPE_WORDS) as u32;
+        def.cells = cells.min(MAX_TYPE_CELLS) as u32;
+        def.fields = fields;
+        self.struct_state[id] = StructState::Done;
+    }
+
+    /// Asegura que ya se conocen los campos de un struct. `false` si están a medias.
+    pub(crate) fn struct_ready(&mut self, id: usize, used_at: Span) -> bool {
+        self.resolve_struct(id);
+        if self.struct_state[id] == StructState::Done {
+            return true;
         }
-        self.types.structs[id].words = words.min(MAX_TYPE_WORDS) as u32;
-        self.types.structs[id].fields = fields;
-        state[id] = 2;
+        // La dependencia directa es E0072; aquí se llega a través de una constante.
+        let def = &self.types.structs[id];
+        self.diags.push(
+            Diagnostic::error(
+                "E0391",
+                used_at,
+                format!("el tipo `{}` depende de sí mismo", def.name),
+            )
+            .label("ciclo a través de una constante")
+            .also(def.span, "se define aquí")
+            .hint("da a la constante un valor que no use este tipo"),
+        );
+        false
     }
 
     /// Struct que aparece por valor dentro de un tipo.
@@ -397,6 +428,40 @@ impl<'a> Sema<'a> {
         );
     }
 
+    /// Comprueba que un tipo de ese tamaño se puede manejar.
+    fn fits(&mut self, span: Span, words: u64, cells: u64) -> bool {
+        if words > MAX_TYPE_WORDS {
+            self.too_big(span, words);
+        } else if cells > MAX_TYPE_CELLS {
+            self.diags.push(
+                Diagnostic::error("S0004", span, "tipo demasiado grande")
+                    .label(format!(
+                        "contiene {cells} valores, contando los structs, y el máximo son {MAX_TYPE_CELLS}"
+                    ))
+                    .hint("reduce los structs anidados o vacíos"),
+            );
+        } else {
+            return true;
+        }
+        false
+    }
+
+    /// Comprueba que se puede formar `[elem; n]`.
+    pub(crate) fn array_ok(&mut self, elem: &Ty, n: u32, elem_span: Span, span: Span) -> bool {
+        let (words, cells) = (self.types.words(elem), self.types.cells(elem));
+        if words == 0 {
+            let shown = self.types.show(elem).to_string();
+            self.diags.push(
+                Diagnostic::error("S0003", elem_span, "array de elementos vacíos")
+                    .label(format!("`{shown}` no ocupa memoria"))
+                    .hint("si solo importa cuántos hay, basta un entero"),
+            );
+            return false;
+        }
+        let n = n as u64;
+        self.fits(span, words as u64 * n, cells as u64 * n + 1)
+    }
+
     /// Convierte un tipo escrito. `refs` indica si aquí se admiten `&T` y `&mut T`.
     pub(crate) fn resolve_ty(&mut self, t: &TypeExpr, refs: bool) -> Ty {
         match &t.kind {
@@ -412,16 +477,7 @@ impl<'a> Sema<'a> {
                 let (true, Some(n)) = (e != Ty::Error, n) else {
                     return Ty::Error;
                 };
-                if e == Ty::Unit {
-                    self.diags.push(
-                        Diagnostic::error("S0003", elem.span, "array de elementos vacíos")
-                            .label("`()` no ocupa memoria"),
-                    );
-                    return Ty::Error;
-                }
-                let words = self.types.words(&e) as u64 * n as u64;
-                if words > MAX_TYPE_WORDS {
-                    self.too_big(t.span, words);
+                if !self.array_ok(&e, n, elem.span, t.span) {
                     return Ty::Error;
                 }
                 Ty::Array(Arc::new(e), n)
@@ -455,15 +511,18 @@ impl<'a> Sema<'a> {
     }
 
     fn named_ty(&mut self, n: &Arc<str>, span: Span) -> Ty {
-        if let Some(t) = self.type_names.get(n) {
-            return t.clone();
+        match self.type_names.get(n).cloned() {
+            Some(Ty::Struct(id)) if !self.struct_ready(id, span) => return Ty::Error,
+            Some(t) => return t,
+            None => {}
         }
         let mut d = Diagnostic::error("E0412", span, format!("no existe el tipo `{n}`"))
             .label("tipo desconocido");
         let hint = match &**n {
-            "usize" | "u8" | "u16" | "u64" | "u128" => {
-                Some("los enteros son `i32` y `u32`; ambos sirven como índice".to_owned())
-            }
+            "usize" | "u8" | "u16" | "u64" | "u128" => Some(
+                "los enteros son `i32` y `u32`; ambos sirven como índice y como longitud"
+                    .to_owned(),
+            ),
             "isize" | "i8" | "i16" | "i64" | "i128" => {
                 Some("los enteros son `i32` y `u32`".to_owned())
             }
@@ -484,7 +543,7 @@ impl<'a> Sema<'a> {
 
     /// Evalúa la longitud de un array.
     pub(crate) fn array_len(&mut self, e: &Expr) -> Option<u32> {
-        if !self.only_scalars(e) {
+        if !self.only_constants(e) {
             self.diags.push(
                 Diagnostic::error(
                     "E0435",
@@ -524,8 +583,8 @@ impl<'a> Sema<'a> {
     }
 
     fn resolve_signatures(&mut self, fns: &[&'a ast::FnDecl]) {
-        for (i, c) in self.const_decls.clone().iter().enumerate() {
-            self.const_types[i] = self.resolve_ty(&c.ty, false);
+        for i in 0..self.const_decls.len() {
+            self.const_ty(i, self.const_decls[i].name.span);
         }
         for f in fns {
             if f.params.len() > MAX_PARAMS {
@@ -575,81 +634,116 @@ impl<'a> Sema<'a> {
 
     // --- Constantes ----------------------------------------------------------
 
-    /// La expresión solo usa literales y constantes escalares: se puede evaluar antes de
-    /// conocer los structs.
-    fn only_scalars(&self, e: &Expr) -> bool {
+    /// ¿Está formada solo por literales y constantes? Distingue «no es constante» de los demás
+    /// errores que pueda tener una longitud.
+    fn only_constants(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Int(..) | ExprKind::Bool(_) | ExprKind::Char(_) => true,
-            ExprKind::Path(n) => self
-                .const_names
-                .get(n)
-                .is_some_and(|id| self.const_types[*id].is_scalar()),
-            ExprKind::Unary(_, a) => self.only_scalars(a),
-            ExprKind::Cast(a, t) => {
-                matches!(t.kind, TypeKind::I32 | TypeKind::U32) && self.only_scalars(a)
-            }
-            ExprKind::Binary(_, a, b) | ExprKind::AndAnd(a, b) | ExprKind::OrOr(a, b) => {
-                self.only_scalars(a) && self.only_scalars(b)
-            }
+            ExprKind::Path(n) => self.const_names.contains_key(n),
+            ExprKind::Unary(_, a)
+            | ExprKind::Cast(a, _)
+            | ExprKind::Len(a)
+            | ExprKind::Field(a, _) => self.only_constants(a),
+            ExprKind::Binary(_, a, b)
+            | ExprKind::AndAnd(a, b)
+            | ExprKind::OrOr(a, b)
+            | ExprKind::Index(a, b) => self.only_constants(a) && self.only_constants(b),
             _ => false,
         }
     }
 
     fn eval_constants(&mut self) {
-        let mut total = 0u64;
         for id in 0..self.const_decls.len() {
-            total += self.types.words(&self.const_types[id]) as u64;
-            if total > MAX_CONST_WORDS {
-                let span = self.const_decls[id].name.span;
-                self.too_big(span, total);
+            self.const_value(id, self.const_decls[id].name.span);
+            if self.const_words > MAX_CONST_WORDS {
                 return;
             }
-            self.const_value(id, self.const_decls[id].name.span);
         }
     }
 
-    /// Valor de una constante, que se evalúa la primera vez que se necesita.
-    pub(crate) fn const_value(&mut self, id: ConstId, used_at: Span) -> Option<&ConstVal> {
-        match self.const_state[id] {
-            ConstState::Done => return self.const_values[id].as_ref(),
-            ConstState::Failed => return None,
-            ConstState::Busy => {
-                let name = self.const_decls[id].name.clone();
-                self.diags.push(
-                    Diagnostic::error(
-                        "E0391",
-                        used_at,
-                        format!("la constante `{}` depende de sí misma", name.name),
-                    )
-                    .label("ciclo")
-                    .also(name.span, "se define aquí"),
-                );
-                return None;
-            }
-            ConstState::Pending => {}
-        }
-        if self.const_depth >= MAX_CONST_DEPTH {
-            self.diags.push(Diagnostic::error(
+    fn const_cycle(&mut self, id: ConstId, used_at: Span) {
+        let name = &self.const_decls[id].name;
+        self.diags.push(
+            Diagnostic::error(
                 "E0391",
                 used_at,
-                format!("más de {MAX_CONST_DEPTH} constantes encadenadas"),
-            ));
+                format!("la constante `{}` depende de sí misma", name.name),
+            )
+            .label("ciclo")
+            .also(name.span, "se define aquí"),
+        );
+    }
+
+    /// Empieza a calcular una constante, si no hay ya demasiadas esperando.
+    fn open_const(&mut self, used_at: Span) -> bool {
+        if self.const_depth >= MAX_CONST_DEPTH {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0391",
+                    used_at,
+                    format!("más de {MAX_CONST_DEPTH} constantes encadenadas"),
+                )
+                .label("esta ya no se calcula"),
+            );
+            return false;
+        }
+        self.const_depth += 1;
+        true
+    }
+
+    /// Tipo de una constante. Puede depender del valor de otras: `[i32; N]`.
+    pub(crate) fn const_ty(&mut self, id: ConstId, used_at: Span) -> Ty {
+        match &self.const_types[id] {
+            Lazy::Done(t) => return t.clone(),
+            Lazy::Busy => {
+                self.const_cycle(id, used_at);
+                return Ty::Error;
+            }
+            Lazy::Pending => {}
+        }
+        if !self.open_const(used_at) {
+            return Ty::Error;
+        }
+        self.const_types[id] = Lazy::Busy;
+        let ty = self.resolve_ty(&self.const_decls[id].ty, false);
+        self.const_depth -= 1;
+        self.const_types[id] = Lazy::Done(ty.clone());
+        ty
+    }
+
+    /// Valor de una constante; `None` si tiene errores, ya notificados.
+    pub(crate) fn const_value(&mut self, id: ConstId, used_at: Span) -> Option<&ConstVal> {
+        if let Lazy::Pending = self.const_values[id] {
+            let ty = self.const_ty(id, used_at);
+            if !self.open_const(used_at) {
+                return None;
+            }
+            self.const_values[id] = Lazy::Busy;
+            let value = self.eval_const(id, &ty);
+            self.const_depth -= 1;
+            self.const_values[id] = Lazy::Done(value);
+        }
+        if let Lazy::Busy = self.const_values[id] {
+            self.const_cycle(id, used_at);
+        }
+        match &self.const_values[id] {
+            Lazy::Done(v) => v.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn eval_const(&mut self, id: ConstId, ty: &Ty) -> Option<ConstVal> {
+        let decl = self.const_decls[id];
+        let full = self.const_words > MAX_CONST_WORDS;
+        self.const_words += self.types.weight(ty);
+        if self.const_words > MAX_CONST_WORDS {
+            if !full {
+                self.too_big(decl.name.span, self.const_words);
+            }
             return None;
         }
-        self.const_state[id] = ConstState::Busy;
-        self.const_depth += 1;
-        let decl = self.const_decls[id];
-        let ty = self.const_types[id].clone();
-        let value = check::const_expr(self, &decl.value, Some(&ty));
-        self.const_depth -= 1;
-        self.const_state[id] = match value {
-            Ok((_, v)) => {
-                self.const_values[id] = Some(v);
-                ConstState::Done
-            }
-            Err(()) => ConstState::Failed,
-        };
-        self.const_values[id].as_ref()
+        let value = check::const_expr(self, &decl.value, Some(ty));
+        value.ok().map(|(_, v)| v)
     }
 
     // --- Comprobaciones globales ----------------------------------------------

@@ -102,7 +102,7 @@ fn from_const(v: &ConstVal) -> Value {
 fn run_here(p: &TProgram, platform: Platform, max_steps: u64) -> Outcome {
     let anchor = 0u8;
     let words = |f: &TFn| -> u64 {
-        let locals = f.locals.iter().map(|l| p.types.words(&l.ty) as u64);
+        let locals = f.locals.iter().map(|l| p.types.weight(&l.ty));
         locals.sum::<u64>() + 2
     };
     let mut it = Interp {
@@ -251,7 +251,7 @@ impl<'p> Interp<'p> {
     fn read(&mut self, p: &'p Place) -> R<Value> {
         let ptr = self.locate(p)?;
         // Copiar un valor grande cuesta más que leer una palabra.
-        self.tick(self.p.types.words(&p.ty) as u64 / 4)?;
+        self.tick(self.p.types.weight(&p.ty) / 4)?;
         match self.get(&ptr) {
             Some(Value::Empty) | None => self.trap(TrapKind::MemoryFault),
             Some(v) => Ok(v.clone()),
@@ -372,7 +372,7 @@ impl<'p> Interp<'p> {
             TExprKind::Array(v) => Value::Agg(self.all(v)?),
             TExprKind::Repeat(v, n) => {
                 let v = self.expr(v)?;
-                self.tick(self.p.types.words(&e.ty) as u64 / 4)?;
+                self.tick(self.p.types.weight(&e.ty) / 4)?;
                 Value::Agg(vec![v; *n as usize])
             }
             TExprKind::Struct(_, fields) => {
