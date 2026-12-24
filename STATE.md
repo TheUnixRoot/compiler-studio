@@ -17,6 +17,14 @@
 
 ## Decisiones de diseño
 
+- **Memoria de las variables**: `Slot::life` e `Inst::Call::at` son instantes de un reloj que sigue el orden
+  del fuente. Dos variables cuyos ámbitos no se solapan pueden compartir sitio (`ir::Layout`, en el marco
+  de RV32 y en `dmem`). Se apoya en que sema no admite referencias que sobrevivan a su ámbito.
+- **Orden de los bloques**: uno se coloca cuando ya lo están los que llevan a él, porque el reparto de
+  registros usa un único intervalo por registro y un bloque lejano alarga todas las vidas.
+- **Presupuestos de los análisis** (`MAX_RANGES`, `MAX_COPIES`): al agotarse no se supone nada; el código es
+  correcto, con menos optimización. Una función con más de 16 palabras de variables en memoria no se
+  integra en otra recursiva.
 - **Destinos reales consultados** (repos públicos del mismo autor): `risc-v` (= `rv32-studio`) y
   `fpga-studio`. Codificaciones, mapa MMIO, `ecall` y límites salen de su código, no de memoria.
   Commits de referencia: `fpga-studio@321d733` (v2 final) y `risc-v@c212762`. El contrato de los
@@ -27,6 +35,20 @@
   comprobación y saltan a `panic_indice` / `panic_division`; el oráculo da el mismo tipo de error.
 - **Mini Borrow Checker léxico**: un préstamo guardado en una variable dura hasta el final del ámbito
   de esa variable (más estricto que NLL). Los arrays son `Move` aunque su elemento sea `Copy`.
+  - El préstamo de un temporal sin `let` acaba al usarlo; el de un argumento, cuando vuelve la llamada.
+  - La guarda de un `match` solo puede leer el valor examinado y lo que captura el patrón (`E0510`).
+    El movimiento o el `&mut` del patrón ocurre después, si la guarda se cumple.
+  - Las referencias de los parámetros se tratan como si compartieran una sola vida `'a`. Es la única
+    relajación conocida respecto a `rustc` y no afecta a la ejecución.
+  - El límite de trabajo (`S0008`) cuenta entradas del estado copiadas o recorridas.
+- **Sintaxis**: el parser cuenta las llaves abiertas para recuperarse de un error sin inventar otros.
+  Cada `Token` guarda su posición final. El cuerpo de un brazo de `match` sigue la regla de las sentencias.
+- **Constantes y tipos** se resuelven bajo demanda (pendiente, en curso, hecho): una longitud puede usar
+  otra constante, también un array o un `struct`, y los ciclos dan `E0391` o `E0072`.
+  Los tipos se miden en palabras de memoria y en `cells` (valores que contienen).
+- **Expresiones que no terminan**: tienen tipo `Ty::Never` y siguen en el árbol. `Ty::Error` significa que
+  ya se dio un diagnóstico; si quedara alguno sin errores, sema emite `ICE` y no se genera código.
+- Las comprobaciones de un `match` que dependen del tipo entero final se hacen al acabar la función.
 - **IR** no SSA con registros virtuales; invariante: todo uso está dominado por alguna definición.
 - **Soft-cores**: todo se integra en `main`, sin pila; variables en memoria con dirección estática en
   `dmem`, evitando `0xF0–0xFF` (E/S). MIPS no usa `BNE` ni ARM usa `BMI`/`SUBS`, aunque el hardware
@@ -36,18 +58,26 @@
   `FUZZ=n SEED=s cargo test -p compiler-core --test ir` (o `--test golden`) amplía la campaña.
 - **Emuladores**: el de RV32 ensambla el *texto* emitido; los de los soft-cores decodifican las
   *palabras* y rechazan toda instrucción fuera del repertorio. Un ciclo por instrucción.
-- **Validación cruzada de H3** (hecha a mano, no está en CI): 507 programas ejecutados en los binarios
-  reales de `rv32-studio` y `fpga-studio` (consola, palabras de `imem`, registros finales y LED),
-  sin discrepancias.
+- **Límites de una ejecución**: 50 M ciclos, 30 M pasos del intérprete y 20 s. El tiempo agotado, o que el
+  cliente se vaya, es `TrapKind::TimeLimit`: un límite de recursos, nunca una discrepancia. Como todo
+  cuesta un ciclo, ninguna instrucción puede hacer un trabajo sin límite.
+- **RV32**: el tipo de `panic` sale de la última cadena impresa (etiqueta `panic_division_msg`), no de la
+  consola, que puede estar recortada.
+- **Validación cruzada** (hecha a mano, no está en CI): programas ejecutados en los binarios reales de
+  `rv32-studio` y `fpga-studio` (consola, palabras de `imem`, registros finales y LED), sin discrepancias.
 - **Constantes en los soft-cores**: `backend/constants.rs` busca la secuencia más corta de sumas y
   duplicaciones; las que se repiten o están en bucles se llevan a la entrada.
 - **API**: `/api/compile` y `/api/run` devuelven lo mismo que `--emit json` y `run --json`
   (`report.rs`). El trabajo pesado va a `spawn_blocking` con un semáforo; máximo 50 M ciclos.
   Que el programa no compile no es un error HTTP: `200` con `ok: false` y diagnósticos.
+- **Servidor**: bucle de aceptación propio (`serve.rs`) porque `axum::serve` no limita el tiempo de las
+  cabeceras. `texts.rs` traduce la ayuda y los errores de clap.
 - **Códigos de salida de la CLI**: 1 no compila, 2 uso, 3 error de ejecución, 4 sin verificar.
 - **Web**: módulos ES sin dependencias (`web/js`); un color por línea del fuente y `data-src` en cada
   fila de IR/ensamblador/AST para sincronizar. Todo texto del usuario entra como texto, no como HTML.
   Probada con Playwright desde fuera del repositorio (no hay Node en el proyecto).
+  - `version` cambia solo si cambian el programa o las opciones; copiar y ejecutar reutilizan el resultado.
+  - Una ejecución se identifica por su `AbortController`; la respuesta de otra se descarta.
 - **Ejecutable Linux distribuible**: estático con musl. Enlazado con la glibc de una distribución
   reciente no arranca en Debian 12.
 - **Docker**: en el entorno de desarrollo Docker Hub está bloqueado; se probó la etapa de ejecución
