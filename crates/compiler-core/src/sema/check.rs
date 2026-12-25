@@ -333,6 +333,15 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
     }
 
+    /// Tipo que debe tener el valor final inalcanzable de una rama. Si ninguna termina, manda el que
+    /// se espera fuera.
+    fn dead_type(&self, joined: &Ty, expected: Option<&Ty>) -> Option<Ty> {
+        match self.shallow(joined) {
+            Ty::Never => expected.cloned(),
+            t => Some(t),
+        }
+    }
+
     fn coerce_tail(&mut self, b: &mut TBlock, want: &Ty, what: &str) {
         if let Some(t) = b.tail.take() {
             b.tail = Some(Box::new(self.coerce(*t, want, what)));
@@ -604,6 +613,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 let ty = p.ty.clone();
                 let shift = matches!(op, BinOp::Shl | BinOp::Shr);
                 let v = self.expr(rhs, (!shift).then_some(&ty));
+                if self.changes_operand(&p, &v) {
+                    return error(span);
+                }
                 let v = self.operand(v);
                 let deref = self.deref_hint(&v);
                 if !self.operands(span, *op, &ty, &v, deref) {
@@ -666,16 +678,16 @@ impl<'s, 'a> FnCx<'s, 'a> {
                 if !self.storable(&ty, span) {
                     return error(span);
                 }
-                if n > 1 && !self.s.types.is_copy(&ty) && !self.is_const_value(&v) {
+                if !self.s.array_ok(&ty, n, v.span, span) {
+                    return error(span);
+                }
+                if n > 1 && !self.s.types.is_copy(&ty) && !self.is_repeatable(&v) {
                     let shown = self.show(&ty);
                     self.s.diags.push(
                         Diagnostic::error("E0277", v.span, "`[valor; N]` necesita un valor `Copy`")
                             .label(format!("`{shown}` se mueve y no se puede repetir"))
-                            .hint("repite un literal o una constante, o escribe cada elemento"),
+                            .hint("repite una constante (`const`) o escribe cada elemento"),
                     );
-                    return error(span);
-                }
-                if !self.s.array_ok(&ty, n, v.span, span) {
                     return error(span);
                 }
                 let ty = Ty::Array(Arc::new(v.ty.clone()), n);
@@ -1090,6 +1102,40 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
     }
 
+    /// En `a[i] += r` con `r: &i32` Rust calcula antes el lugar que `r`, al revés que con `*r`.
+    /// Solo se nota si el índice cambia `r`, y en ese caso se rechaza.
+    fn changes_operand(&mut self, target: &Place, v: &TExpr) -> bool {
+        let TExprKind::Read(Place {
+            root: Root::Local(r),
+            ..
+        }) = &v.kind
+        else {
+            return false;
+        };
+        if !matches!(self.shallow(&v.ty), Ty::Ref(false, _)) {
+            return false;
+        }
+        let mut found = false;
+        target.visit(&mut |e| {
+            if let TExprKind::Assign(p, _) = &e.kind {
+                found |= p.proj.is_empty() && matches!(&p.root, Root::Local(l) if l == r);
+            }
+        });
+        if found {
+            let name = &self.locals[*r].name;
+            self.s.diags.push(
+                Diagnostic::error(
+                    "S0010",
+                    v.span,
+                    format!("el índice de la izquierda cambia `{name}`"),
+                )
+                .label("no está claro qué valor se usa")
+                .hint("calcula antes el índice en una variable"),
+            );
+        }
+        found
+    }
+
     // --- Operadores ----------------------------------------------------------
 
     fn unary(&mut self, span: Span, op: UnOp, a: &Expr, expected: Option<&Ty>) -> TExpr {
@@ -1189,11 +1235,19 @@ impl<'s, 'a> FnCx<'s, 'a> {
         let mut y = self.expr(b, (!shift).then_some(&x.ty));
         // Dos referencias se comparan por el valor apuntado; una referencia y un entero, no.
         let is_ref = |e: &TExpr| matches!(self.shallow(&e.ty), Ty::Ref(..));
-        if !cmp || is_ref(&x) && is_ref(&y) {
+        let both = cmp && is_ref(&x) && is_ref(&y);
+        let explicit = |e: &TExpr| matches!(e.kind, TExprKind::Ref(..));
+        let mut deref = None;
+        if both && (explicit(&x) || explicit(&y)) {
+            deref =
+                Some("compara los valores: sin `&`, y con `*` delante de las referencias".into());
+        } else if !cmp || both {
             (x, y) = (self.operand(x), self.operand(y));
         }
         let xt = x.ty.clone();
-        let deref = self.deref_hint(&x).or_else(|| self.deref_hint(&y));
+        let deref = deref
+            .or_else(|| self.deref_hint(&x))
+            .or_else(|| self.deref_hint(&y));
         if !self.operands(span, op, &xt, &y, deref) {
             return error(span);
         }
@@ -1267,6 +1321,21 @@ impl<'s, 'a> FnCx<'s, 'a> {
                     Diagnostic::error("E0015", span, "no se pueden llamar funciones aquí")
                         .label("una constante se calcula al compilar"),
                 );
+                return error(span);
+            }
+            _ if self.lookup(&name.name).is_some() => {
+                self.s.diags.push(
+                    Diagnostic::error(
+                        "E0618",
+                        name.span,
+                        format!("`{}` es una variable, no una función", name.name),
+                    )
+                    .label("no se puede llamar")
+                    .hint("cambia el nombre de la variable, que tapa el de la función"),
+                );
+                for a in args {
+                    self.expr(a, None);
+                }
                 return error(span);
             }
             (Some(i), _) => {
@@ -1365,7 +1434,20 @@ impl<'s, 'a> FnCx<'s, 'a> {
         }
     }
 
-    /// Expresión que se puede repetir aunque no sea `Copy`: literales y constantes.
+    /// Valor que se puede repetir aunque no sea `Copy`: una constante, como en Rust, o un array
+    /// constante de elementos `Copy`, que aquí se mueve pero en Rust se copia.
+    fn is_repeatable(&self, e: &TExpr) -> bool {
+        let mut elem = &e.ty;
+        while let Ty::Array(t, _) = elem {
+            elem = t;
+        }
+        match &e.kind {
+            TExprKind::Read(p) if matches!(p.root, Root::Const(_)) && p.proj.is_empty() => true,
+            _ => self.s.types.is_copy(&self.shallow(elem)) && self.is_const_value(e),
+        }
+    }
+
+    /// Literales y constantes.
     fn is_const_value(&self, e: &TExpr) -> bool {
         match &e.kind {
             TExprKind::Int(_) | TExprKind::Str(_) => true,
@@ -1746,10 +1828,12 @@ impl<'s, 'a> FnCx<'s, 'a> {
             );
             return error(span);
         };
-        if self.shallow(&first) == Ty::Never {
-            self.coerce_tail(&mut then, &ty, "una rama del `if`");
+        if let Some(ty) = self.dead_type(&ty, expected) {
+            if self.shallow(&first) == Ty::Never {
+                self.coerce_tail(&mut then, &ty, "una rama del `if`");
+            }
+            self.coerce_dead(&mut other, &ty, "una rama del `if`");
         }
-        self.coerce_dead(&mut other, &ty, "una rama del `if`");
         TExpr {
             kind: TExprKind::If(Box::new(cond), then, Some(Box::new(other))),
             ty,
@@ -1918,8 +2002,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
             out.push(arm);
         }
         self.diverges = before || diverges;
-        for a in &mut out {
-            self.coerce_dead(&mut a.body, &result, "un brazo del `match`");
+        if let Some(ty) = self.dead_type(&result, expected) {
+            for a in &mut out {
+                self.coerce_dead(&mut a.body, &ty, "un brazo del `match`");
+            }
         }
         // Con patrones erróneos no se sabe qué valores faltan.
         if let Some(arms) = patterns {

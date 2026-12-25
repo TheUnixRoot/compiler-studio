@@ -1344,13 +1344,15 @@ impl<'a> Checker<'a> {
         let mut prov = Vec::new();
         for a in arms {
             if let Some(g) = &a.guard {
-                // Si el patrón no encaja, la guarda ni se evalúa. Con varias alternativas puede
-                // evaluarse más de una vez.
-                for _ in 0..a.pats.len().min(2) {
+                // Si el patrón no encaja, la guarda ni se evalúa. Con varias alternativas se puede
+                // repetir, y cada vez un préstamo puede pasar a otra variable, como en un bucle.
+                for _ in 0..a.pats.len() {
                     self.state = start.clone();
                     self.guard(g, &a.pats, subject);
                     let failed = self.state.take();
-                    self.merge(&mut start, failed);
+                    if !self.merge(&mut start, failed) {
+                        break;
+                    }
                 }
             }
             let (end, p) = self.branch(&start, |c| {

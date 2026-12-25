@@ -218,3 +218,17 @@ fn rangos_que_llegan_a_los_extremos() {
         }
     }
 }
+
+#[test]
+fn miles_de_alternativas_repetidas_con_una_guarda_con_efectos() {
+    let pats = vec!["1"; 16_000].join("|");
+    let src = format!(
+        "fn main() -> i32 {{ let mut c = 0; match 5 {{ {pats} if {{ c += 1; c == 0 }} => 1, _ => 0 }} }}"
+    );
+    for t in [Rv32im, MiniMips] {
+        let start = Instant::now();
+        assert_eq!(verified(&src, t, 1), 0);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "{t:?}: {took:?}");
+    }
+}

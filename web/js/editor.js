@@ -18,6 +18,8 @@ export class Editor {
     this.lit = 0;
     this.area.addEventListener("input", () => { this.render(); this.follow(); onChange(); });
     this.area.addEventListener("keydown", (e) => this.key(e));
+    // Escape solo vale para el Tab siguiente: con el ratón o al salir se olvida.
+    for (const type of ["pointerdown", "blur"]) this.area.addEventListener(type, () => { this.escaped = false; });
     const line = (e) => {
       const n = Math.floor((e.clientY - this.area.getBoundingClientRect().top) / ROW) + 1;
       return n <= this.html.length ? n : 0;

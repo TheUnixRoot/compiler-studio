@@ -5,7 +5,7 @@ use compiler_server::cli::{self, Cli, Command, ServeArgs, EXIT_USAGE};
 use compiler_server::serve::IDLE_TIMEOUT;
 use compiler_server::texts;
 use std::future::Future;
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use tokio::net::{lookup_host, TcpListener};
@@ -124,9 +124,18 @@ async fn bind(args: &ServeArgs, try_next_ports: bool) -> Result<TcpListener, Str
     let mut error = String::new();
     for port in args.port..=last {
         addrs.iter_mut().for_each(|a| a.set_port(port));
-        match TcpListener::bind(&addrs[..]).await {
-            Ok(l) => return Ok(l),
-            Err(e) => error = cannot_listen(args, port, &texts::io_cause(&e)),
+        // De una en una: `bind` con varias solo da el error de la última, y en un equipo sin IPv6
+        // el de `::1` taparía que el puerto está ocupado.
+        let mut cause = None;
+        for addr in &addrs {
+            match TcpListener::bind(addr).await {
+                Ok(l) => return Ok(l),
+                Err(e) if cause.is_none() || e.kind() == ErrorKind::AddrInUse => cause = Some(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = cause {
+            error = cannot_listen(args, port, &texts::io_cause(&e));
         }
     }
     Err(error)

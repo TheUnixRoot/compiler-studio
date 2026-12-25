@@ -443,3 +443,22 @@ fn las_copias_del_estado_tienen_limite() {
     let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(kib < 300 * 1024, "{kib} KiB");
 }
+
+#[test]
+fn un_prestamo_avanza_con_cada_repeticion_de_la_guarda() {
+    let program = |pats: &str, x: &str| {
+        format!(
+            "fn main() {{ let z = 0; let mut c = &z; {{ let x = 1;
+             let mut a = &z; let mut b = &z;
+             match 5 {{ {pats} if {{ c = b; b = a; a = {x}; false }} => {{}} _ => {{}} }} }}
+             print_i32(*c); }}"
+        )
+    };
+    fails(
+        "E0597",
+        "no vive lo suficiente",
+        &program("5 | 5 | 5", "«&x»"),
+    );
+    // Con dos vueltas el préstamo de `x` no llega hasta `c`.
+    prints("0", &program("5 | 5 | 5", "&z"));
+}

@@ -462,7 +462,7 @@ impl TBlock {
 }
 
 impl Place {
-    fn visit(&self, f: &mut dyn FnMut(&TExpr)) {
+    pub fn visit(&self, f: &mut dyn FnMut(&TExpr)) {
         if let Root::Temp(_, e) = &self.root {
             e.visit(f);
         }

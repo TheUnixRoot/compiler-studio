@@ -276,6 +276,9 @@ fn summary(r: &RunReport, out: &mut dyn Write) -> std::io::Result<()> {
             "   salida recortada: solo se muestran los primeros {kib} KiB"
         )?;
     }
+    if !r.uart.is_empty() {
+        writeln!(out, "   UART: {:?}", r.uart)?;
+    }
     match (&r.trap, r.return_value) {
         (Some(t), _) => {
             let line = t.line.map(|l| format!(" (línea {l})")).unwrap_or_default();

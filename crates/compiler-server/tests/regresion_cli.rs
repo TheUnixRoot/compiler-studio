@@ -213,3 +213,14 @@ fn las_senales_se_atienden_antes_de_anunciar_el_servidor() {
         assert_eq!(code, Some(0));
     }
 }
+
+#[test]
+fn la_salida_por_la_uart_se_muestra() {
+    let dir = folder("uart");
+    let src = "fn main() { mmio_write(0x40020000, 72); mmio_write(0x40020000, 105); }";
+    std::fs::write(dir.join("a.rs"), src).unwrap();
+    let args = ["run", "a.rs", "-t", "rv32im"];
+    let o = command(&args).current_dir(&dir).output().unwrap();
+    assert!(text(&o.stdout).contains("UART: \"Hi\""), "{o:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

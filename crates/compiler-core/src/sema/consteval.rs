@@ -75,7 +75,10 @@ impl Sema<'_> {
             TExprKind::Str(s) => Ok(ConstVal::Str(s.clone())),
             TExprKind::Unit => Ok(ConstVal::Unit),
             TExprKind::Read(p) => self.const_place(p),
-            TExprKind::Len(_, n) => Ok(ConstVal::Int(*n)),
+            TExprKind::Len(p, n) => {
+                self.const_path(p)?;
+                Ok(ConstVal::Int(*n))
+            }
             TExprKind::Unary(op, a) => {
                 let v = self.const_int(a)?;
                 // El literal de `-2147483648` se guarda sin signo: ese sí cabe.
@@ -171,6 +174,19 @@ impl Sema<'_> {
             );
             return Err(());
         };
+        let path = self.const_path(p)?;
+        let mut v = self.const_value(id, p.span).ok_or(())?;
+        for i in path {
+            let ConstVal::Agg(items) = v else {
+                return Err(());
+            };
+            v = items.get(i).ok_or(())?;
+        }
+        Ok(v.clone())
+    }
+
+    /// Campos e índices de `p`, con los índices calculados y dentro de rango.
+    fn const_path(&mut self, p: &Place) -> Result<Vec<usize>, ()> {
         let mut path = Vec::new();
         for proj in &p.proj {
             let i = match &proj.kind {
@@ -190,13 +206,6 @@ impl Sema<'_> {
             };
             path.push(i);
         }
-        let mut v = self.const_value(id, p.span).ok_or(())?;
-        for i in path {
-            let ConstVal::Agg(items) = v else {
-                return Err(());
-            };
-            v = items.get(i).ok_or(())?;
-        }
-        Ok(v.clone())
+        Ok(path)
     }
 }

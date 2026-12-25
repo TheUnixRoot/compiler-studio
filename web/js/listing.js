@@ -2,16 +2,20 @@
 import { $, el, number, hex, segmented, copy, toast } from "./util.js";
 import * as highlight from "./highlight.js";
 
-/** Filas con la línea del fuente en `data-src`. */
+/** Cada fila son varios nodos: con cientos de miles, el navegador se bloquea y agota la memoria. */
+const MAX_ROWS = 4000;
+
+/** Filas con la línea del fuente en `data-src`. Copiar usa siempre el texto completo. */
 function listing(lines, map, colors, paint, extra = () => []) {
   const box = el("div", { class: "listing" });
-  lines.forEach((text, i) => {
+  lines.slice(0, MAX_ROWS).forEach((text, i) => {
     const src = map[i] ?? 0;
     const c = colors.get(src);
     const code = el("span");
     code.innerHTML = paint(text); // `highlight` escapa el texto.
     box.append(el("div", { class: c == null ? null : `linked c${c}`, "data-src": src || null }, extra(i), code));
   });
+  if (lines.length > MAX_ROWS) box.append(el("p", { class: "pad muted" }, `Se muestran ${number(MAX_ROWS)} de ${number(lines.length)} líneas`));
   return box;
 }
 

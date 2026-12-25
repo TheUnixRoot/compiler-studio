@@ -879,22 +879,34 @@ pub fn dead_code(f: &mut Func) -> u32 {
 pub fn simplify_cfg(f: &mut Func) -> u32 {
     let mut n = 0;
     // Saltar directamente al final de una cadena de bloques vacíos.
-    let forward: Vec<BlockId> = (0..f.blocks.len())
-        .map(|b| {
-            let mut t = b;
-            for _ in 0..f.blocks.len() {
-                match &f.blocks[t] {
-                    Block {
-                        insts,
-                        term: Term::Jump(next),
-                        ..
-                    } if insts.is_empty() && *next != t => t = *next,
-                    _ => break,
-                }
+    // Se anota el final de cada tramo recorrido para no repetirlo: puede haber miles en cadena.
+    let mut forward: Vec<Option<BlockId>> = vec![None; f.blocks.len()];
+    for b in 0..f.blocks.len() {
+        let mut path = Vec::new();
+        let mut t = b;
+        loop {
+            if let Some(end) = forward[t] {
+                t = end;
+                break;
             }
-            t
-        })
-        .collect();
+            forward[t] = Some(t);
+            match &f.blocks[t] {
+                Block {
+                    insts,
+                    term: Term::Jump(next),
+                    ..
+                } if insts.is_empty() => {
+                    path.push(t);
+                    t = *next;
+                }
+                _ => break,
+            }
+        }
+        for p in path {
+            forward[p] = Some(t);
+        }
+    }
+    let forward: Vec<BlockId> = forward.into_iter().flatten().collect();
     for b in &mut f.blocks {
         b.term.map_succs(|t| {
             n += (forward[t] != t) as u32;

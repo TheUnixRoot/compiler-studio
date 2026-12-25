@@ -81,7 +81,7 @@ main { --left: 46%; flex: 1; min-height: 0; display: grid; grid-template-columns
 .f { color: #d2a8ff; } .i { color: #7ee787; } .m { color: #8b949e; font-style: italic; } .l { color: #e3b341; }
 
 /* Diagnósticos */
-#problems { flex: none; max-height: 45%; overflow: auto; border-top: 1px solid var(--border); background: var(--surface); }
+#problems { flex: none; max-height: 45%; overflow: auto; scroll-padding-top: 34px; border-top: 1px solid var(--border); background: var(--surface); }
 #problems summary { position: sticky; top: 0; z-index: 1; background: var(--surface); padding: 7px 12px; cursor: pointer; font-weight: 600; }
 #problems.bad summary { color: var(--bad); } #problems.warn summary { color: var(--warn); }
 #problems-list { border-top: 1px solid var(--border); }

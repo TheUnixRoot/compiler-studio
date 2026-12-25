@@ -637,3 +637,75 @@ fn un_literal_con_signo_o_negado_toma_el_tipo_de_la_conversion() {
     let shown = rejects("fn main() { let _x = -1 as u32; }", &["E0600"]);
     assert!(shown.contains("`-1i32 as u32`"), "{shown}");
 }
+
+#[test]
+fn ramas_que_no_terminan_con_un_valor_inalcanzable() {
+    for body in [
+        "if c { return 1; 0 } else { return 2; 0 }",
+        "match c { true => { return 1; 0 }, false => { return 2; 0 } }",
+    ] {
+        let src = format!("fn g(c: bool) -> i32 {{ {body} }} fn main() -> i32 {{ g(true) }}");
+        assert_eq!(ret(&src), 1);
+    }
+    rejects(
+        "fn g(c: bool) -> i32 { if c { return 1; true } else { return 2; 0 } } fn main() { g(true); }",
+        &["E0308"],
+    );
+}
+
+#[test]
+fn los_indices_de_len_se_comprueban_en_las_constantes() {
+    let a = "const A: [[i32; 2]; 2] = [[1, 2], [3, 4]];";
+    let main = "fn main() -> i32 { N }";
+    rejects(
+        &format!("{a} const N: i32 = A[5].len() as i32; {main}"),
+        &["E0080"],
+    );
+    let ok = format!("{a} const N: i32 = A[1].len() as i32; {main}");
+    assert_eq!(ret(&ok), 2);
+}
+
+#[test]
+fn una_variable_tapa_a_la_funcion() {
+    let f = "fn n(v: i32) -> i32 { v }";
+    rejects(&format!("{f} fn main() {{ let n = 1; n(n); }}"), &["E0618"]);
+    rejects("fn main() { let print_i32 = 3; print_i32(4); }", &["E0618"]);
+    let ok = format!("{f} fn main() -> i32 {{ {{ let n = 1; print_i32(n); }} n(2) }}");
+    assert_eq!(ret(&ok), 2);
+}
+
+#[test]
+fn solo_se_repite_lo_que_rust_repite() {
+    let p = "struct P { x: i32 } const Q: P = P { x: 4 };";
+    for v in ["P { x: 1 }", "[P { x: 1 }]"] {
+        rejects(
+            &format!("{p} fn main() {{ let _a = [{v}; 3]; }}"),
+            &["E0277"],
+        );
+    }
+    let src =
+        format!("{p} fn main() -> i32 {{ let a = [Q; 3]; let b = [[1; 2]; 3]; a[2].x + b[2][1] }}");
+    assert_eq!(ret(&src), 5);
+}
+
+#[test]
+fn el_indice_no_cambia_la_referencia_que_se_suma() {
+    let vars = "let x = 1; let y = 10; let mut r = &x; let mut a = [0, 0];";
+    let shown = rejects(
+        &format!("fn main() {{ {vars} a[{{ r = &y; 0 }}] += r; }}"),
+        &["S0010"],
+    );
+    assert!(shown.contains("calcula antes el índice"), "{shown}");
+    let body = format!("{vars} a[{{ r = &y; 0 }}] += *r; a[1] += r; a[0] * 100 + a[1]");
+    assert_eq!(main_ret(&body), 110);
+}
+
+#[test]
+fn comparar_con_una_referencia_explicita() {
+    let shown = rejects(
+        "fn main() { let a = 1; let r = &a; if r == &a {} }",
+        &["E0369"],
+    );
+    assert!(shown.contains("a `&entero` y `&entero`"), "{shown}");
+    assert!(shown.contains("sin `&`, y con `*`"), "{shown}");
+}
