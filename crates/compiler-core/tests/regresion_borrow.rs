@@ -462,3 +462,34 @@ fn un_prestamo_avanza_con_cada_repeticion_de_la_guarda() {
     // Con dos vueltas el préstamo de `x` no llega hasta `c`.
     prints("0", &program("5 | 5 | 5", "&z"));
 }
+
+#[test]
+fn los_elementos_de_una_constante_no_se_mueven() {
+    let c = "struct S { v: i32 } enum E { A(i32), B }
+        const Q: [S; 2] = [S { v: 1 }, S { v: 2 }]; const ES: [E; 2] = [E::A(7), E::B];
+        const M: [[i32; 2]; 2] = [[1, 2], [3, 4]]; const U: S = S { v: 8 };";
+    let main = |body: &str| format!("{c} fn main() {{ {body} }}");
+    fails(
+        "E0508",
+        "`S` no es `Copy`",
+        &main("let s = «Q[1]»; print_i32(s.v);"),
+    );
+    fails(
+        "E0508",
+        "",
+        &main("let mut s = U; s = «Q[1]»; print_i32(s.v);"),
+    );
+    fails(
+        "E0507",
+        "",
+        &main("match «ES[0]» { E::B => {} e => { match e { _ => {} } } }"),
+    );
+    prints(
+        "24887",
+        &main(
+            "let s = &Q[1]; print_i32(s.v); let f = M[1]; print_i32(f[1]);
+             let u = U; let w = U; print_i32(u.v); print_i32(w.v);
+             match ES[0] { E::A(v) => print_i32(v), _ => {} }",
+        ),
+    );
+}

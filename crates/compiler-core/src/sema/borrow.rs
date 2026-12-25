@@ -841,8 +841,26 @@ impl<'a> Checker<'a> {
         prov
     }
 
+    /// Cada uso de una constante es un valor nuevo que se puede mover, pero no uno de sus elementos.
+    fn stuck_in_const(&self, p: &Place) -> bool {
+        matches!(p.root, Root::Const(_))
+            && p.proj.iter().any(|p| matches!(p.kind, ProjKind::Index(..)))
+            && !self.types.is_rust_copy(&p.ty)
+    }
+
     fn read_place(&mut self, p: &'a Place) -> Prov {
         let Some(local) = self.walk_place(p, false) else {
+            if self.stuck_in_const(p) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0508",
+                        p.span,
+                        "no se puede mover un elemento fuera de un array constante",
+                    )
+                    .label(format!("`{}` no es `Copy`", self.types.show(&p.ty)))
+                    .hint("préstalo con `&`, o copia por separado las partes que necesites"),
+                );
+            }
             return Vec::new();
         };
         let path = self.steps(p);
@@ -1330,6 +1348,11 @@ impl<'a> Checker<'a> {
             };
             if let Some(l) = local {
                 self.access(l, &path, p, how);
+            } else if self.stuck_in_const(p) {
+                let whole = |p: &TPat| matches!(p, TPat::Bind(_));
+                if arms.iter().any(|a| a.pats.iter().any(whole)) {
+                    self.whole_capture(p.span);
+                }
             }
         }
         let subject = place.zip(local).map(|(place, local)| Subject {
@@ -1398,6 +1421,14 @@ impl<'a> Checker<'a> {
         });
     }
 
+    fn whole_capture(&mut self, at: Span) {
+        self.diags.push(
+            Diagnostic::error("E0507", at, "no se puede mover fuera de aquí")
+                .label("un brazo captura el valor completo")
+                .hint("usa `_` en lugar de un nombre"),
+        );
+    }
+
     fn bind(&mut self, pat: &TPat, subject: Option<Subject<'_>>, in_guard: bool) {
         match pat {
             TPat::Variant(_, Some(inner)) => {
@@ -1419,11 +1450,7 @@ impl<'a> Checker<'a> {
                 }
                 // Capturar un enum entero lo mueve.
                 if s.path.iter().any(|s| !matches!(s, Step::Field(_))) {
-                    self.diags.push(
-                        Diagnostic::error("E0507", s.place.span, "no se puede mover fuera de aquí")
-                            .label("este brazo captura el valor completo")
-                            .hint("usa `_` en lugar de un nombre"),
-                    );
+                    self.whole_capture(s.place.span);
                     return;
                 }
                 self.access(s.local, s.path, s.place, Access::Move);

@@ -13,7 +13,7 @@
 | H4 Servidor + API + CLI | hecho |
 | H5 Web | hecho |
 | H6 Empaquetado y CI | hecho |
-| H7 Revisión adversarial + README | en curso |
+| H7 Revisión adversarial + README | hecho |
 
 ## Decisiones de diseño
 
@@ -46,9 +46,11 @@
   - El límite de trabajo (`S0008`) cuenta entradas del estado copiadas o recorridas; además hay como mucho
     `MAX_LOANS` préstamos activos, que es lo que acota la memoria.
 - **Relajaciones conocidas respecto a `rustc`**, sin efecto en la ejecución: la vida única de los parámetros,
-  `-(-r)` con un entero de tipo aún sin decidir y `return` o `break` como operando.
+  `-(-r)` con un entero de tipo aún sin decidir, `return` o `break` como operando y el tipo del valor
+  inalcanzable de un bloque suelto (`let v = { return 3; u };`).
 - **Referencias en operaciones**: solo se sigue sola una `&` a entero o `bool` en operadores aritméticos, de
   bits, de desplazamiento y unarios, y a la derecha de una asignación compuesta. En lo demás hay que escribir `*r`.
+  En `a[i] += r` Rust calcula el lugar antes que `r`; si el índice cambia `r` se rechaza (`S0010`).
 - `let _ = lugar;` (`TExprKind::Discard`) evalúa la raíz y los índices sin leer ni mover el valor.
 - **Sintaxis**: el parser cuenta las llaves abiertas para recuperarse de un error sin inventar otros.
   Cada `Token` guarda su posición final. El cuerpo de un brazo de `match` sigue la regla de las sentencias.
@@ -96,5 +98,5 @@
   - Una ejecución se identifica por su `AbortController`; la respuesta de otra se descarta.
 - **Ejecutable Linux distribuible**: estático con musl. Enlazado con la glibc de una distribución
   reciente no arranca en Debian 12.
-- **Docker**: en el entorno de desarrollo Docker Hub está bloqueado; se probó la etapa de ejecución
-  (distroless) con el binario ya compilado y las instrucciones de la etapa de compilación por separado.
+- **Docker**: la imagen se ha compilado y ejecutado entera. Detrás de un proxy que cambia los certificados hay que dar
+  su CA a la etapa de compilación; el `Dockerfile` no lo contempla.

@@ -92,8 +92,8 @@ impl Homes {
         match self.alloc.loc[r as usize] {
             Loc::Phys(p) => Ok(p),
             Loc::Spill(k) => Err(self.spills[k as usize]),
-            // Solo los registros que no se leen nunca; `$zero` y `r11` no se escriben.
-            Loc::None => Err(self.spills.first().copied().unwrap_or(0)),
+            // Solo los registros que no aparecen en ninguna instrucción.
+            Loc::None => Err(0),
         }
     }
 }
@@ -128,7 +128,6 @@ pub(super) fn generate(
     let (alloc, spills, dmem) =
         fit.map_err(|needed| vec![no_registers(main_span, needed, dmem.free())])?;
     let returns = f.returns;
-    let spilled = alloc.spills;
     let homes = Homes { alloc, spills };
     let mut code = if mips {
         mini_mips::emit(&f, &homes)
@@ -170,7 +169,7 @@ pub(super) fn generate(
         registers: names.len() as u32,
         register_names: names,
         stack_bytes: 0,
-        data_words: dmem.used() - (spilled == 0) as u32,
+        data_words: dmem.used(),
         rodata_bytes: 0,
         bram_words: Some(words as u32),
     };
@@ -222,7 +221,7 @@ fn place(f: &mut Func, dmem: &Dmem, mips: bool) -> Result<(Allocation, Vec<u32>,
         hints: &hints,
     });
     let mut dmem = dmem.clone();
-    let needed = alloc.spills.max(1);
+    let needed = alloc.spills;
     let spills: Option<Vec<u32>> = (0..needed).map(|_| dmem.alloc(1, FOREVER)).collect();
     Ok((alloc, spills.ok_or(needed)?, dmem))
 }

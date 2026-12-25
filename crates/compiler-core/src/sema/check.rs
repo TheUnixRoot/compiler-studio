@@ -334,12 +334,36 @@ impl<'s, 'a> FnCx<'s, 'a> {
     }
 
     /// Tipo que debe tener el valor final inalcanzable de una rama. Si ninguna termina, manda el que
-    /// se espera fuera.
-    fn dead_type(&self, joined: &Ty, expected: Option<&Ty>) -> Option<Ty> {
+    /// se espera fuera y, si no se sabe, el del primer valor escrito.
+    fn dead_type(
+        &self,
+        joined: &Ty,
+        expected: Option<&Ty>,
+        first: impl FnOnce() -> Option<Ty>,
+    ) -> Option<Ty> {
         match self.shallow(joined) {
-            Ty::Never => expected.cloned(),
+            Ty::Never => expected.cloned().or_else(first),
             t => Some(t),
         }
+    }
+
+    /// Tipo del primer valor inalcanzable de una expresión que no termina.
+    fn dead_value(&self, e: &TExpr) -> Option<Ty> {
+        match (&e.kind, self.shallow(&e.ty)) {
+            (TExprKind::Block(b), Ty::Never) => self.dead_tail(b),
+            (TExprKind::If(_, t, Some(f)), Ty::Never) => {
+                self.dead_tail(t).or_else(|| self.dead_value(f))
+            }
+            (TExprKind::Match(_, arms), Ty::Never) => {
+                arms.iter().find_map(|a| self.dead_value(&a.body))
+            }
+            (_, Ty::Never) => None,
+            (_, t) => Some(t),
+        }
+    }
+
+    fn dead_tail(&self, b: &TBlock) -> Option<Ty> {
+        b.tail.as_ref().and_then(|t| self.dead_value(t))
     }
 
     fn coerce_tail(&mut self, b: &mut TBlock, want: &Ty, what: &str) {
@@ -1437,13 +1461,9 @@ impl<'s, 'a> FnCx<'s, 'a> {
     /// Valor que se puede repetir aunque no sea `Copy`: una constante, como en Rust, o un array
     /// constante de elementos `Copy`, que aquí se mueve pero en Rust se copia.
     fn is_repeatable(&self, e: &TExpr) -> bool {
-        let mut elem = &e.ty;
-        while let Ty::Array(t, _) = elem {
-            elem = t;
-        }
         match &e.kind {
             TExprKind::Read(p) if matches!(p.root, Root::Const(_)) && p.proj.is_empty() => true,
-            _ => self.s.types.is_copy(&self.shallow(elem)) && self.is_const_value(e),
+            _ => self.s.types.is_rust_copy(&e.ty) && self.is_const_value(e),
         }
     }
 
@@ -1828,7 +1848,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
             );
             return error(span);
         };
-        if let Some(ty) = self.dead_type(&ty, expected) {
+        let dead = self.dead_type(&ty, expected, || {
+            self.dead_tail(&then).or_else(|| self.dead_value(&other))
+        });
+        if let Some(ty) = dead {
             if self.shallow(&first) == Ty::Never {
                 self.coerce_tail(&mut then, &ty, "una rama del `if`");
             }
@@ -2002,7 +2025,10 @@ impl<'s, 'a> FnCx<'s, 'a> {
             out.push(arm);
         }
         self.diverges = before || diverges;
-        if let Some(ty) = self.dead_type(&result, expected) {
+        let dead = self.dead_type(&result, expected, || {
+            out.iter().find_map(|a| self.dead_value(&a.body))
+        });
+        if let Some(ty) = dead {
             for a in &mut out {
                 self.coerce_dead(&mut a.body, &ty, "un brazo del `match`");
             }

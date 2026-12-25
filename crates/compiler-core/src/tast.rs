@@ -138,6 +138,13 @@ impl Types {
             _ => true,
         }
     }
+    /// Tipos `Copy` en Rust: aquí los arrays se mueven siempre.
+    pub fn is_rust_copy(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Array(elem, _) => self.is_rust_copy(elem),
+            _ => self.is_copy(t),
+        }
+    }
     pub fn show<'a>(&'a self, ty: &'a Ty) -> ShowTy<'a> {
         ShowTy { types: self, ty }
     }

@@ -709,3 +709,23 @@ fn comparar_con_una_referencia_explicita() {
     assert!(shown.contains("a `&entero` y `&entero`"), "{shown}");
     assert!(shown.contains("sin `&`, y con `*`"), "{shown}");
 }
+
+#[test]
+fn valores_inalcanzables_de_tipos_distintos_sin_tipo_esperado() {
+    let program = |v: &str| {
+        format!("fn g(c: bool) -> i32 {{ let _v = {v}; 7 }} fn main() -> i32 {{ g(true) }}")
+    };
+    for v in [
+        "if c { return 1; 0 } else { return 2; true }",
+        "match c { true => { return 1; 0 }, _ => { return 2; true } }",
+        "if c { return 1; } else if c { return 1; 0 } else { return 2; true }",
+    ] {
+        rejects(&program(v), &["E0308"]);
+    }
+    for v in [
+        "if c { return 1; 0 } else { return 2; 5u32 }",
+        "if c { return 1; } else { return 2; true }",
+    ] {
+        assert_eq!(ret(&program(v)), 1);
+    }
+}

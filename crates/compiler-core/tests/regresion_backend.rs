@@ -232,3 +232,20 @@ fn miles_de_alternativas_repetidas_con_una_guarda_con_efectos() {
         assert!(took < Duration::from_secs(5), "{t:?}: {took:?}");
     }
 }
+
+#[test]
+fn los_datos_pueden_ocupar_toda_la_dmem() {
+    let program = |n: u32| {
+        format!(
+            "fn main() -> i32 {{ let mut a = [1; 60]; let mut b = [2; {n}]; a[3] = 5; b[7] = 6;
+             let mut s = 0; for i in 0..60 {{ s += a[i]; }} for i in 0..{n} {{ s += b[i]; }} s }}"
+        )
+    };
+    for t in [MiniMips, MiniArm] {
+        for level in 0..3 {
+            assert_eq!(verified(&program(192), t, level), 64 + 388);
+            assert_eq!(ok(&program(192), t, level).stats.data_words, 252);
+            assert_eq!(error(&program(193), t, level).code, "T0002");
+        }
+    }
+}
